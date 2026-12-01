@@ -72,6 +72,11 @@ Plonge skips a root outside one,
 lists it in the `scan` and `clean` reports with the reason,
 and does not search a parent folder for repositories.
 The report calls each root a project.
+Plonge resolves each root's symlinks and works on the physical paths,
+so a folder given twice, once through a symlink, is scanned once;
+the report says what a root given through a symlink resolved to.
+A cache that two roots reach by different paths is measured, counted,
+and cleaned once.
 
 ## Delete project caches
 
@@ -122,7 +127,41 @@ a timer or cron job, or a process that starts after the last check.
 The [rule reference](docs/rules.md#caches-that-a-running-process-uses)
 describes what the check can miss.
 
+To keep a service's caches while it restarts, crashes, or deploys,
+protect its Git checkout:
+
+```console
+$ plonge protect /srv/bot --note bot.service
+Protected /srv/bot: mark at /srv/bot/.git/plonge-protect
+```
+
+Plonge then keeps every project cache in that checkout,
+whatever the project's activity, and no `clean` option overrides this.
+The report has one line for each protected checkout:
+
+```console
+Protected /srv/bot: 14 caches kept (bot.service); mark at /srv/bot/.git/plonge-protect
+```
+
+`plonge unprotect /srv/bot` removes the mark
+and says whether a pattern still protects the checkout.
+To protect checkouts that do not exist yet,
+list patterns in `protect` in your rules file:
+
+```toml
+protect = ["/srv/*", "!/srv/scratch"]
+```
+
+The patterns follow the `.gitignore` rules, and the last one that matches decides.
+A pattern matches a checkout's physical path
+and its path through each root that you or mise gave,
+but not a path that no scanned root used.
+
+The [rule reference](docs/rules.md#protected-checkouts) describes
+the mark, the pattern syntax, and how Plonge matches a checkout.
+
 Before each deletion, Plonge checks again that no process uses the cache,
+that its checkout is not protected,
 and that the path is still a directory,
 is not a symlink, is inside its root, is ignored by Git,
 and contains no tracked files.
@@ -249,7 +288,7 @@ Git cannot protect edits inside an ignored folder
 that has no repository of its own.
 Use `refuse_inside` to protect files within a cache that a rebuild cannot restore.
 
-`names` and `skip` add to the defaults.
+`names`, `skip`, and `protect` add to the defaults.
 A `beside` or `refuse_inside` entry replaces the default for that name,
 and a global rule replaces the whole default rule with the same `id`, including its checks.
 See the [rule reference](docs/rules.md) for the full format

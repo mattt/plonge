@@ -59,13 +59,22 @@ func Inspect(ctx context.Context, sel Selection) (Inventory, error) {
 		broken = p.BrokenLinks
 	}
 	paths = append(paths, sel.Roots...)
+	// Scan physical paths, so that two spellings of one folder,
+	// through a symlink, are one root and one set of caches.
+	// The spellings stay for reports, activity, and protect patterns.
+	paths, spellings, unresolved := scan.ResolveRoots(paths)
 	// Only a root in a Git work tree covers the roots inside it.
 	// Detect skips a root outside one, so the roots inside it stay.
 	inTree := scan.WorkTrees(ctx, paths)
 	paths = mise.DropNested(paths, func(root string) bool { return inTree[root] })
-	inv.Roots = scan.Run(ctx, paths, inv.Rules)
+	inv.Roots = scan.Run(ctx, paths, inv.Rules, spellings)
+	// A root that plonge cannot resolve is skipped, so nothing in it is deleted.
+	for _, u := range unresolved {
+		inv.Roots = append(inv.Roots, scan.Root{Path: u.Path, Skipped: u.Reason})
+	}
 	inv.Sources = agents.Apply(ctx, inv.Roots, env.Home, inv.Now)
 	inv.Sources = append(inv.Sources, scan.RefuseUsed(ctx, inv.Roots, procs.System()))
+	scan.OnePerCache(inv.Roots)
 	inv.Sizes = scan.Measure(ctx, inv.Roots)
 	inv.Report = report.Build(inv.Roots, inv.Sizes, inv.Rules.QuietHours, broken, inv.Now)
 	inv.Report.ActivitySources = inv.Sources
@@ -106,7 +115,11 @@ func Clean(ctx context.Context, opts CleanOptions) (clean.Result, Inventory, err
 	}
 	copts.Apply = opts.Apply
 	copts.StillBusy = func(root string) string { return agents.Busy(ctx, root, inv.Env.Home) }
-	copts.InUse = clean.InUseChecker(ctx, procs.System(), time.Now)
+	copts.InUse = clean.InUsePathsChecker(ctx, procs.System(), time.Now)
+	copts.ProtectPatterns = func() ([]string, error) {
+		r, err := LoadRules(inv.Env)
+		return r.Protect, err
+	}
 	var res clean.Result
 	run := func() { res = clean.Run(ctx, inv.Roots, inv.Sizes, copts) }
 	if opts.Apply {

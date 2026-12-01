@@ -26,6 +26,11 @@ type packageLayout struct {
 	// unpinned, when not "", is why no one Package.resolved pins the clones.
 	// checkManaged then refuses any clone.
 	unpinned string
+	// protect makes checkManaged refuse a checkout in the cache that a mark
+	// or one of patterns protects. Only project caches set it.
+	protect   bool
+	patterns  []string
+	spellings []Spelling
 }
 
 // swiftPMLayout returns the layout of c when c is a SwiftPM cache:
@@ -44,17 +49,20 @@ func swiftPMLayout(c Candidate) *packageLayout {
 	}
 	project := filepath.Dir(c.Path)
 	dir := filepath.Join(c.Path, sub)
+	var layout *packageLayout
 	if _, err := os.Lstat(filepath.Join(project, "Package.swift")); err == nil {
-		return &packageLayout{
+		layout = &packageLayout{
 			dir:      dir,
 			resolved: filepath.Join(project, "Package.resolved"),
 			pinsName: "Package.resolved",
 		}
+	} else if sub != "" {
+		layout = xcodeLayout(project, dir)
 	}
-	if sub == "" {
-		return nil
+	if layout != nil {
+		layout.protect, layout.patterns, layout.spellings = true, c.patterns, c.spellings
 	}
-	return xcodeLayout(project, dir)
+	return layout
 }
 
 // xcodeLayout returns the layout of a DerivedData folder, whose clones
@@ -160,16 +168,51 @@ func (r managedRepo) what() string {
 // It refuses a Git repository at any depth, as walkCache does,
 // except for the repositories that SwiftPM manages in a SwiftPM cache,
 // which checkManaged then checks with Git.
+// With measure, as at the scan, it records the managed checkouts that it
+// let through, so that Verify can tell when they change.
 func guardCache(ctx context.Context, c Candidate, measure bool) (int64, string) {
-	return guardTree(ctx, c.Path, swiftPMLayout(c), measure)
+	size, reason, trees := guardManaged(ctx, c, measure)
+	if reason == "" && measure && c.managed != nil {
+		c.managed.record(ctx, trees)
+	}
+	return size, reason
+}
+
+// guardManaged is guardCache without the record, and also returns
+// the work trees of the managed checkouts and submodules that it let through.
+func guardManaged(ctx context.Context, c Candidate, measure bool) (int64, string, []string) {
+	size, reason, repos := guardTree(ctx, c.Path, swiftPMLayout(c), measure)
+	return size, reason, managedTrees(repos)
+}
+
+// listManaged walks c again, without measuring or checking the clones,
+// and returns the work trees of the managed checkouts and submodules in it,
+// or why c must not be deleted when it now holds any other repository.
+func listManaged(c Candidate) (string, []string) {
+	layout := swiftPMLayout(c)
+	if layout == nil {
+		return "", nil
+	}
+	_, reason, repos := walkCache(c.Path, nil, false, true, layout)
+	return reason, managedTrees(repos)
+}
+
+func managedTrees(repos []managedRepo) []string {
+	var trees []string
+	for _, r := range repos {
+		if r.kind == checkoutRepo || r.kind == submoduleTree {
+			trees = append(trees, r.path)
+		}
+	}
+	return trees
 }
 
 // guardTree measures dir, with measure, and returns why dir must not be deleted,
-// or "" when it may be.
+// or "" when it may be, and the managed repositories that it found.
 // It refuses a Git repository at any depth, as walkCache does,
 // except for the repositories that layout lets through,
 // which checkManaged then checks with Git. The size of a refused dir is 0.
-func guardTree(ctx context.Context, dir string, layout *packageLayout, measure bool) (int64, string) {
+func guardTree(ctx context.Context, dir string, layout *packageLayout, measure bool) (int64, string, []managedRepo) {
 	size, reason, repos := walkCache(dir, nil, measure, true, layout)
 	if reason == "" && len(repos) > 0 {
 		reason = checkManaged(ctx, dir, layout, repos)
@@ -177,7 +220,7 @@ func guardTree(ctx context.Context, dir string, layout *packageLayout, measure b
 	if reason != "" {
 		size = 0
 	}
-	return size, reason
+	return size, reason, repos
 }
 
 // GuardDerivedData measures each folder in dirs, with measure,
@@ -196,7 +239,7 @@ func GuardDerivedData(ctx context.Context, dirs []string, measure bool) ([]int64
 	reasons := make([]string, len(dirs))
 	parallel(len(dirs), func(i int) {
 		layout := &packageLayout{dir: filepath.Join(dirs[i], "SourcePackages")}
-		sizes[i], reasons[i] = guardTree(ctx, dirs[i], layout, measure)
+		sizes[i], reasons[i], _ = guardTree(ctx, dirs[i], layout, measure)
 	})
 	return sizes, reasons
 }
@@ -225,6 +268,13 @@ type mirror struct {
 func checkManaged(ctx context.Context, dir string, layout *packageLayout, repos []managedRepo) string {
 	first := func() string {
 		return repoReason(dir, repos[0].path, repos[0].what())
+	}
+	// A checkout that a mark or a pattern protects keeps the cache,
+	// whatever else is true of it; check that first, so the report says so.
+	// A checkout that plonge cannot check refuses the cache at the end,
+	// after the checks below, which give more specific reasons.
+	if reason := protectedManaged(ctx, dir, layout, repos, false); reason != "" {
+		return reason
 	}
 	if layout.unpinned != "" {
 		return first() + ", and " + layout.unpinned
@@ -267,6 +317,9 @@ func checkManaged(ctx context.Context, dir string, layout *packageLayout, repos 
 		case r.kind == submoduleDir:
 			return repoReason(dir, r.path, r.what()) + " that no submodule in its checkout uses"
 		}
+	}
+	if reason := protectedManaged(ctx, dir, layout, repos, true); reason != "" {
+		return reason
 	}
 	return ""
 }
@@ -676,4 +729,24 @@ func readPins(path string) (map[string]pin, error) {
 		}
 	}
 	return pins, nil
+}
+
+// protectedManaged returns why a managed checkout or submodule in dir keeps
+// the cache: a mark or a pattern protects it, or, withErrors,
+// plonge cannot tell whether one does. It returns "" otherwise,
+// and always for a cache that is not a project cache.
+func protectedManaged(ctx context.Context, dir string, layout *packageLayout, repos []managedRepo, withErrors bool) string {
+	if !layout.protect {
+		return ""
+	}
+	for _, r := range repos {
+		if r.kind != checkoutRepo && r.kind != submoduleTree {
+			continue
+		}
+		v := aliased(nestedCheckout(ctx, r.path), layout.spellings).check(layout.patterns)
+		if v.protected() && (withErrors || v.err == "") {
+			return repoReason(dir, r.path, "a Git repository") + " that is " + v.reason()
+		}
+	}
+	return ""
 }

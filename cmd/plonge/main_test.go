@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +39,12 @@ func binDir(t *testing.T) string {
 func setup(t *testing.T) (home string) {
 	t.Helper()
 	t.Setenv("PATH", binDir(t))
-	home = t.TempDir()
+	// Plonge reports physical paths, so give it a home without symlinks,
+	// as the temporary directory on macOS is not.
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
@@ -52,6 +59,13 @@ func setup(t *testing.T) (home string) {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// Variables from a calling Git, such as a hook, would point the test's
+	// own Git commands at another repository.
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
 	return home
 }
 
@@ -641,6 +655,10 @@ func TestUsage(t *testing.T) {
 		{[]string{"scan", "extra"}, 2, ""},
 		{[]string{"disk", "--help"}, 0, "--warn-below"},
 		{[]string{"disk", "extra"}, 2, ""},
+		{[]string{"protect", "--help"}, 0, "--note"},
+		{[]string{"unprotect", "--help"}, 0, "Usage: plonge unprotect"},
+		{[]string{"protect", "a", "b"}, 2, ""},
+		{[]string{"unprotect", "--note", "x"}, 2, ""},
 		{[]string{"mcp", "--help"}, 0, "stdio"},
 		{[]string{"mcp", "extra"}, 2, ""},
 	}
@@ -765,5 +783,499 @@ func TestCleanRefusesCacheThatAProcessUses(t *testing.T) {
 	}
 	if _, err := os.Stat(cache); err != nil {
 		t.Errorf("a cache that a process uses was deleted: %v", err)
+	}
+}
+
+func TestProtectKeepsCaches(t *testing.T) {
+	home := setup(t)
+	t.Setenv("GIT_CEILING_DIRECTORIES", home)
+	project := filepath.Join(home, "srv", "bot")
+	quietRepo(t, project)
+	cache := filepath.Join(project, "node_modules")
+	// Git gives the mark's folder with symlinks resolved, so the report
+	// shows it in that form, here outside the unresolved home.
+	realProject, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark := filepath.Join(realProject, ".git", "plonge-protect")
+	shown := report.Tilde(mark, home)
+	runOK := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("run(%q) = %d: %s", args, code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	protected := "Protected ~/srv/bot: mark at " + shown + "\n"
+	if out := runOK("protect", project, "--note", "bot.service"); out != protected {
+		t.Errorf("protect output %q, want %q", out, protected)
+	}
+	t.Chdir(filepath.Join(project, "node_modules"))
+	if out := runOK("protect"); out != protected {
+		t.Errorf("second protect output %q, want %q", out, protected)
+	}
+	if body, err := os.ReadFile(mark); err != nil || string(body) != "bot.service\n" {
+		t.Errorf("mark %q, %v; protect without --note must keep the note", body, err)
+	}
+	// A new note replaces the mark with a new file; it does not rewrite the old one.
+	before, err := os.Lstat(mark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runOK("protect", "--note", "bot.service", project)
+	if after, err := os.Lstat(mark); err != nil || os.SameFile(before, after) {
+		t.Errorf("protect --note rewrote the mark in place: %v", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(mark)); len(entries) == 0 {
+		t.Fatal("no Git directory")
+	} else {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".plonge-protect") {
+				t.Errorf("protect left %s", e.Name())
+			}
+		}
+	}
+
+	args := []string{"--no-mise", "--root", project}
+	line := "Protected ~/srv/bot: 1 cache kept (bot.service); mark at " + shown + "\n"
+	out := runOK(append([]string{"scan"}, args...)...)
+	if !strings.Contains(out, line) || !strings.Contains(out, "Total: 0 B in 0 caches") ||
+		strings.Contains(out, "Refused") || strings.Contains(out, report.UnprotectHint) {
+		t.Errorf("scan output:\n%s", out)
+	}
+	out = runOK(append([]string{"clean", "--apply", "--include-active"}, args...)...)
+	if !strings.Contains(out, line+report.UnprotectHint+"\n") || strings.Contains(out, "Refused") {
+		t.Errorf("clean output:\n%s", out)
+	}
+	if _, err := os.Stat(cache); err != nil {
+		t.Fatalf("clean deleted a protected cache: %v", err)
+	}
+
+	var got struct {
+		Items     []struct{ Path string }
+		Refused   []struct{ Path string }
+		Selected  struct{ Caches int }
+		Protected []map[string]any
+	}
+	out = runOK(append([]string{"clean", "--json"}, args...)...)
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	want := []map[string]any{{
+		"project": project, "repository": project, "mark": mark, "note": "bot.service", "caches": float64(1),
+	}}
+	if len(got.Items) != 0 || len(got.Refused) != 0 || got.Selected.Caches != 0 || !reflect.DeepEqual(got.Protected, want) {
+		t.Errorf("clean JSON:\n%s", out)
+	}
+
+	removed := "Removed the mark at " + shown + "\nNo protect pattern matches ~/srv/bot\n"
+	if out := runOK("unprotect", project); out != removed {
+		t.Errorf("unprotect output %q, want %q", out, removed)
+	}
+	if out := runOK("unprotect", project); out != "No mark at "+shown+"\nNo protect pattern matches ~/srv/bot\n" {
+		t.Errorf("second unprotect output %q", out)
+	}
+
+	// A pattern in the rules file protects the checkout without a mark.
+	pattern := filepath.Join(home, "srv", "*")
+	mkfile(t, filepath.Join(home, "config", "plonge", "rules.toml"), "protect = ["+strconv.Quote(pattern)+"]\n")
+	if out := runOK("unprotect", project); out != "No mark at "+shown+"\nStill protected ~/srv/bot: protect lists "+pattern+"\n" {
+		t.Errorf("unprotect with a pattern: output %q", out)
+	}
+	out = runOK(append([]string{"clean"}, args...)...)
+	if want := "Protected ~/srv/bot: 1 cache kept; protect lists " + filepath.Join(home, "srv", "*") + "\n"; !strings.Contains(out, want) ||
+		strings.Contains(out, report.UnprotectHint) {
+		t.Errorf("clean output lacks %q, or has the hint:\n%s", want, out)
+	}
+	out = runOK(append([]string{"scan", "--json"}, args...)...)
+	if !strings.Contains(out, `"pattern": `+strconv.Quote(filepath.Join(home, "srv", "*"))) {
+		t.Errorf("scan JSON lacks the pattern:\n%s", out)
+	}
+}
+
+// TestProtectNeedsWorkTree runs the commands in a bare repository.
+// Git stops there and does not look further up for a work tree,
+// which plonge would otherwise find even above GIT_CEILING_DIRECTORIES.
+func TestProtectNeedsWorkTree(t *testing.T) {
+	home := setup(t)
+	bare := filepath.Join(home, "bare.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", bare).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v\n%s", err, out)
+	}
+	for _, cmd := range []string{"protect", "unprotect"} {
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{cmd, bare}, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "is not in a Git work tree") {
+			t.Errorf("%s in a bare repository = %d, stderr %q", cmd, code, stderr.String())
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(bare, "plonge-protect")); !os.IsNotExist(err) {
+		t.Errorf("protect wrote a mark in a bare repository: %v", err)
+	}
+}
+
+func TestProtectNoteLimits(t *testing.T) {
+	home := setup(t)
+	project := filepath.Join(home, "app")
+	gitInit(t, project)
+	mark := filepath.Join(project, ".git", "plonge-protect")
+	for _, note := range []string{"a\nb", "a\tb", "\xff", strings.Repeat("é", 201)} {
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"protect", project, "--note", note}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "--note must") {
+			t.Errorf("protect --note %q = %d, stderr %q", note, code, stderr.String())
+		}
+	}
+	if _, err := os.Lstat(mark); !os.IsNotExist(err) {
+		t.Errorf("a rejected note made a mark: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"protect", project, "--note", strings.Repeat("é", 200)}, &stdout, &stderr); code != 0 {
+		t.Errorf("protect with a note of 200 characters = %d: %s", code, stderr.String())
+	}
+}
+
+// TestProtectKeepsMarkMode replaces a mark with a new note
+// and keeps the mode that the mark had.
+func TestProtectKeepsMarkMode(t *testing.T) {
+	home := setup(t)
+	project := filepath.Join(home, "app")
+	gitInit(t, project)
+	mark := filepath.Join(project, ".git", "plonge-protect")
+	mkfile(t, mark, "old\n")
+	if err := os.Chmod(mark, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"protect", project, "--note", "new"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("protect = %d: %s", code, stderr.String())
+	}
+	info, err := os.Lstat(mark)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v, %v; want 0600", info.Mode(), err)
+	}
+	if body, _ := os.ReadFile(mark); string(body) != "new\n" {
+		t.Errorf("mark %q", body)
+	}
+}
+
+// TestUnprotectFollowsSymlinkBeforeDotDot removes the mark of the checkout
+// that the file system reaches through link/.., not of the checkout
+// that holds the link, which cleaning the path as text would name.
+func TestUnprotectFollowsSymlinkBeforeDotDot(t *testing.T) {
+	home := setup(t)
+	a, b := filepath.Join(home, "a"), filepath.Join(home, "b")
+	gitInit(t, a)
+	gitInit(t, b)
+	if err := os.Mkdir(filepath.Join(a, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(a, "sub"), filepath.Join(b, "link")); err != nil {
+		t.Fatal(err)
+	}
+	markA, markB := filepath.Join(a, ".git", "plonge-protect"), filepath.Join(b, ".git", "plonge-protect")
+	mkfile(t, markA, "")
+	mkfile(t, markB, "")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"unprotect", b + "/link/.."}, &stdout, &stderr); code != 0 {
+		t.Fatalf("unprotect = %d: %s", code, stderr.String())
+	}
+	if _, err := os.Lstat(markA); !os.IsNotExist(err) {
+		t.Errorf("the mark of a is still there: %v", err)
+	}
+	if _, err := os.Lstat(markB); err != nil {
+		t.Errorf("unprotect removed the mark of b: %v", err)
+	}
+}
+
+// TestCleanKeepsCacheProtectedThroughAlias scans one checkout through
+// two paths, where only the path through a symlink matches a protect
+// pattern, and keeps its cache in both roots, also with --apply.
+func TestCleanKeepsCacheProtectedThroughAlias(t *testing.T) {
+	home := setup(t)
+	t.Setenv("GIT_CEILING_DIRECTORIES", home)
+	srv := filepath.Join(home, "srv")
+	project := filepath.Join(srv, "app")
+	quietRepo(t, project)
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(srv, alias); err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(alias, "app")
+	mkfile(t, filepath.Join(home, "config", "plonge", "rules.toml"), "protect = ["+strconv.Quote(viaAlias)+"]\n")
+
+	args := []string{"clean", "--apply", "--include-active", "--no-mise", "--root", project, "--root", viaAlias}
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	// One line for the checkout, under the path of whichever root comes first.
+	want := ": 1 cache kept; protect lists " + viaAlias + "\n"
+	if out := stdout.String(); strings.Count(out, "Protected ~/") != 1 || !strings.Contains(out, want) ||
+		strings.Contains(out, "deleted") || strings.Contains(out, report.UnprotectHint) {
+		t.Errorf("output lacks %q, or deleted something, or has the hint:\n%s", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(project, "node_modules", "x.js")); err != nil {
+		t.Errorf("clean deleted the protected cache: %v", err)
+	}
+}
+
+// TestUnprotectSaysWhenItCannotTell removes the mark and fails, without
+// promising protection, when it cannot read the protect patterns.
+func TestUnprotectSaysWhenItCannotTell(t *testing.T) {
+	home := setup(t)
+	project := filepath.Join(home, "app")
+	gitInit(t, project)
+	mark := filepath.Join(project, ".git", "plonge-protect")
+	mkfile(t, mark, "")
+	mkfile(t, filepath.Join(home, "config", "plonge", "rules.toml"), "protect = [\"relative/x\"]\n")
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"unprotect", project}, &stdout, &stderr)
+	if code != 1 || !strings.HasPrefix(stdout.String(), "Removed the mark at ") ||
+		!strings.Contains(stderr.String(), "cannot tell whether a protect pattern still protects ~/app") ||
+		strings.Contains(stdout.String()+stderr.String(), "stays protected") {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Lstat(mark); !os.IsNotExist(err) {
+		t.Errorf("the mark is still there: %v", err)
+	}
+}
+
+// aliasSetup makes ~/srv and a symlink ~/alias to it,
+// and writes a rules file that protects pattern.
+func aliasSetup(t *testing.T, home, pattern string) (srv, alias string) {
+	t.Helper()
+	t.Setenv("GIT_CEILING_DIRECTORIES", home)
+	srv, alias = filepath.Join(home, "srv"), filepath.Join(home, "alias")
+	if err := os.MkdirAll(srv, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(srv, alias); err != nil {
+		t.Fatal(err)
+	}
+	if pattern != "" {
+		mkfile(t, filepath.Join(home, "config", "plonge", "rules.toml"), "protect = ["+strconv.Quote(pattern)+"]\n")
+	}
+	return srv, alias
+}
+
+func cleanApply(t *testing.T, roots ...string) string {
+	t.Helper()
+	args := []string{"clean", "--apply", "--include-active", "--no-mise"}
+	for _, r := range roots {
+		args = append(args, "--root", r)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s\n%s", code, stderr.String(), stdout.String())
+	}
+	return stdout.String()
+}
+
+// TestCleanKeepsNestedCheckoutProtectedThroughAlias protects a checkout
+// nested in a root by a pattern that names it only through a symlink.
+func TestCleanKeepsNestedCheckoutProtectedThroughAlias(t *testing.T) {
+	home := setup(t)
+	pattern := filepath.Join(home, "alias", "app", "vendor", "lib")
+	srv, alias := aliasSetup(t, home, pattern)
+	app := filepath.Join(srv, "app")
+	quietRepo(t, app)
+	lib := filepath.Join(app, "vendor", "lib")
+	quietRepo(t, lib)
+	out := cleanApply(t, app, filepath.Join(alias, "app"))
+	want := "Protected ~/srv/app/vendor/lib (as ~/alias/app/vendor/lib): 1 cache kept; protect lists " + pattern + "\n"
+	if !strings.Contains(out, want) || !strings.Contains(out, "Resolved root ~/alias/app to ~/srv/app\n") {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "node_modules", "x.js")); err != nil {
+		t.Errorf("clean deleted the protected cache: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(app, "node_modules")); !os.IsNotExist(err) {
+		t.Errorf("clean kept the unprotected cache of the outer checkout: %v", err)
+	}
+}
+
+// TestCleanKeepsCacheProtectedThroughRootWithoutCaches protects a
+// checkout by a pattern for the path of a root that has no caches,
+// given through a symlink, while another root holds the cache.
+func TestCleanKeepsCacheProtectedThroughRootWithoutCaches(t *testing.T) {
+	home := setup(t)
+	pattern := filepath.Join(home, "alias", "app")
+	srv, alias := aliasSetup(t, home, pattern)
+	app := filepath.Join(srv, "app")
+	quietRepo(t, app)
+	api := filepath.Join(app, "api")
+	mkfile(t, filepath.Join(api, "node_modules", "x.js"), "x")
+	if err := os.Remove(filepath.Join(app, "node_modules", "x.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(app, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	mkfile(t, filepath.Join(app, "docs", "index.md"), "")
+	out := cleanApply(t, api, filepath.Join(alias, "app", "docs"))
+	if want := "Protected ~/srv/app (as ~/alias/app): 1 cache kept; protect lists " + pattern + "\n"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(api, "node_modules", "x.js")); err != nil {
+		t.Errorf("clean deleted the protected cache: %v", err)
+	}
+}
+
+// TestCleanKeepsSwiftPMCacheWithDependencyProtectedThroughAlias refuses
+// a .build whose dependency checkout a pattern names only through a symlink.
+func TestCleanKeepsSwiftPMCacheWithDependencyProtectedThroughAlias(t *testing.T) {
+	home := setup(t)
+	pattern := filepath.Join(home, "alias", "app", ".build", "checkouts", "dep")
+	srv, alias := aliasSetup(t, home, pattern)
+	app := filepath.Join(srv, "app")
+	gitInit(t, app)
+	mkfile(t, filepath.Join(app, ".gitignore"), ".build/\n")
+	mkfile(t, filepath.Join(app, "Package.swift"), "// swift-tools-version:5.9\n")
+	dep := filepath.Join(app, ".build", "checkouts", "dep")
+	gitInit(t, dep)
+	out := cleanApply(t, app, filepath.Join(alias, "app"))
+	want := "Refused ~/srv/app/.build: contains a Git repository at checkouts/dep that is protected: protect lists " + pattern + "\n"
+	if !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(dep, ".git")); err != nil {
+		t.Errorf("clean deleted the dependency: %v", err)
+	}
+}
+
+// TestScanDeduplicatesAliasRoots scans a folder given by its own path
+// and through a symlink once, and says which path the symlink gave.
+func TestScanDeduplicatesAliasRoots(t *testing.T) {
+	home := setup(t)
+	srv, alias := aliasSetup(t, home, "")
+	quietRepo(t, srv)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"scan", "--json", "--no-mise", "--root", srv, "--root", alias}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	var got struct {
+		Roots     int
+		Caches    []struct{ Path string }
+		Spellings []struct{ Path, As string }
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatalf("%v\n%s", err, stdout.String())
+	}
+	if got.Roots != 1 || len(got.Caches) != 1 || len(got.Spellings) != 1 || got.Spellings[0].Path != srv || got.Spellings[0].As != alias {
+		t.Errorf("result %+v", got)
+	}
+	stdout.Reset()
+	if code := run([]string{"scan", "--no-mise", "--root", srv, "--root", alias}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if out := stdout.String(); !strings.Contains(out, "Roots: 1 scanned, 0 skipped\nResolved root ~/alias to ~/srv\n") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// TestUnprotectSaysWhenGitFails removes the mark and fails, without
+// promising protection, when Git fails during the pattern check.
+func TestUnprotectSaysWhenGitFails(t *testing.T) {
+	home := setup(t)
+	project := filepath.Join(home, "app")
+	gitInit(t, project)
+	mark := filepath.Join(project, ".git", "plonge-protect")
+	mkfile(t, mark, "")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This git works while the mark exists, and fails once unprotect removes it.
+	fake := t.TempDir()
+	mkfile(t, filepath.Join(fake, "git"), "#!/bin/sh\nif [ ! -e \"$PLONGE_TEST_MARK\" ]; then echo 'fatal: test failure' >&2; exit 128; fi\nexec \""+realGit+"\" \"$@\"\n")
+	if err := os.Chmod(filepath.Join(fake, "git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fake+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PLONGE_TEST_MARK", mark)
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"unprotect", project}, &stdout, &stderr)
+	if code != 1 || !strings.HasPrefix(stdout.String(), "Removed the mark at ") ||
+		!strings.Contains(stderr.String(), "cannot tell whether a protect pattern still protects ~/app") ||
+		!strings.Contains(stderr.String(), "test failure") || strings.Contains(stdout.String(), "No protect pattern") {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
+	}
+}
+
+// TestUnprotectReportsNegation says that a negation excludes the checkout,
+// after it removes the mark.
+func TestUnprotectReportsNegation(t *testing.T) {
+	home := setup(t)
+	project := filepath.Join(home, "srv", "app")
+	gitInit(t, project)
+	mark := filepath.Join(project, ".git", "plonge-protect")
+	mkfile(t, mark, "")
+	mkfile(t, filepath.Join(home, "config", "plonge", "rules.toml"),
+		"protect = ["+strconv.Quote(filepath.Join(home, "srv", "*"))+", "+strconv.Quote("!"+project)+"]\n")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"unprotect", project}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	want := "Removed the mark at ~/srv/app/.git/plonge-protect\nNot protected by a pattern at ~/srv/app: protect lists !" + project + ", which excludes it\n"
+	if stdout.String() != want {
+		t.Errorf("output %q, want %q", stdout.String(), want)
+	}
+}
+
+// TestScanListsSpellingsOfSkippedRoots reports how a root given through
+// a symlink resolved, apart from whether plonge scanned it,
+// and keeps the pair in the JSON output.
+func TestScanListsSpellingsOfSkippedRoots(t *testing.T) {
+	home := setup(t)
+	_, alias := aliasSetup(t, home, "")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"scan", "--no-mise", "--root", alias}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if out := stdout.String(); strings.Contains(out, "Scanned ") || !strings.Contains(out, "Resolved root ~/alias to ~/srv\n") ||
+		!strings.Contains(out, "Skipped root ~/srv: not in a Git work tree") {
+		t.Errorf("output:\n%s", out)
+	}
+	stdout.Reset()
+	if code := run([]string{"scan", "--json", "--no-mise", "--root", alias}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	var got struct {
+		Spellings []struct {
+			Path, As string
+			Root     bool
+		}
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Spellings) != 1 || got.Spellings[0].As != alias || !got.Spellings[0].Root {
+		t.Errorf("spellings %+v", got.Spellings)
+	}
+}
+
+// TestCleanKeepsCacheProtectedThroughRenamedChild protects a checkout by a
+// pattern for its path through a root given as alias/app/manual, where
+// manual is a symlink to docs.
+func TestCleanKeepsCacheProtectedThroughRenamedChild(t *testing.T) {
+	home := setup(t)
+	pattern := filepath.Join(home, "alias", "app")
+	srv, alias := aliasSetup(t, home, pattern)
+	app := filepath.Join(srv, "app")
+	quietRepo(t, app)
+	mkfile(t, filepath.Join(app, "docs", "index.md"), "")
+	if err := os.Symlink("docs", filepath.Join(app, "manual")); err != nil {
+		t.Fatal(err)
+	}
+	api := filepath.Join(app, "api")
+	mkfile(t, filepath.Join(api, "node_modules", "x.js"), "x")
+	out := cleanApply(t, api, filepath.Join(alias, "app", "manual"))
+	if want := "Protected ~/srv/app (as ~/alias/app): 1 cache kept; protect lists " + pattern + "\n"; !strings.Contains(out, want) {
+		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(api, "node_modules", "x.js")); err != nil {
+		t.Errorf("clean deleted the protected cache: %v", err)
 	}
 }

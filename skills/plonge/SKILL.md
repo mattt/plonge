@@ -39,6 +39,11 @@ show them to the user and run a new dry run.
    A busy project has a running or initializing Paseo agent.
    Plonge refuses a project cache that a running process uses
    and names the process in the report.
+   A "Protected" line names a Git checkout whose caches Plonge keeps
+   because of a mark, a `protect` pattern, or a protection check that failed,
+   such as a mark that Plonge cannot read; no `clean` option overrides it.
+   Ask the user before you run `plonge unprotect`,
+   because the mark usually keeps a service's dependencies in place.
    Project cleanup excludes busy projects and, by default, active projects.
    Say which global rules are `prune` and which are `clear`.
    A `prune` rule uses the tool's policy to select unused or stale data.

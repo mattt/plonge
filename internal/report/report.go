@@ -51,6 +51,12 @@ type Report struct {
 	SkippedRoots []SkippedRoot `json:"skipped_roots"`
 	BrokenLinks  int           `json:"broken_links"`
 	Errors       []string      `json:"errors"`
+	// Protected lists the protected checkouts whose caches the scan kept;
+	// those caches are not in Caches, Totals, or Refused.
+	Protected []scan.Protection `json:"protected"`
+	// Spellings map the roots that were given through a symlink
+	// to the physical paths that the report shows.
+	Spellings []scan.Spelling `json:"spellings"`
 	// Refused lists the caches that a running process uses
 	// or that are or hold a Git repository.
 	Refused []scan.Refusal `json:"refused"`
@@ -71,16 +77,20 @@ func Build(roots []scan.Root, sizes [][]int64, quietHours float64, brokenLinks i
 		SkippedRoots: []SkippedRoot{},
 		BrokenLinks:  brokenLinks,
 		Errors:       []string{},
+		Protected:    []scan.Protection{},
+		Spellings:    []scan.Spelling{},
 		Refused:      []scan.Refusal{},
 
 		ActivitySources: []scan.Source{},
 	}
 	for i, root := range roots {
+		r.Spellings = append(r.Spellings, root.Spellings...)
 		if root.Skipped != "" {
 			r.SkippedRoots = append(r.SkippedRoots, SkippedRoot{Path: root.Path, Reason: root.Skipped})
 			continue
 		}
 		r.Errors = append(r.Errors, root.Errors...)
+		r.Protected = scan.AddProtected(r.Protected, root.Protected...)
 		r.Refused = append(r.Refused, root.Refused...)
 		var last *time.Time
 		if !root.LastActivity.IsZero() {
@@ -164,11 +174,12 @@ func WriteTable(w io.Writer, r Report, home string) error {
 	fmt.Fprintf(w, "Total: %s in %s\n", HumanBytes(t.Bytes), plural(t.Caches, "cache"))
 	fmt.Fprintf(w, "Quiet for %s or more: %s in %s\n",
 		hours(r.QuietHours), HumanBytes(t.QuietBytes), plural(t.QuietCaches, "cache"))
-	writeRoots(w, r.Roots, r.SkippedRoots, home)
+	writeRoots(w, r.Roots, r.SkippedRoots, r.Spellings, home)
 	fmt.Fprintf(w, "Broken mise links: %d\n", r.BrokenLinks)
 	if len(r.Errors) > 0 {
 		fmt.Fprintf(w, "Git errors: %d (caches in those repositories are not listed)\n", len(r.Errors))
 	}
+	writeProtected(w, r.Protected, home)
 	WriteRefusals(w, r.Refused, home)
 	writeSources(w, r.ActivitySources)
 	if r.Global != nil {
@@ -180,9 +191,16 @@ func WriteTable(w io.Writer, r Report, home string) error {
 	return err
 }
 
-// writeRoots counts the roots and lists each skipped root with its reason.
-func writeRoots(w io.Writer, roots int, skipped []SkippedRoot, home string) {
+// writeRoots counts the roots, says which physical path each root given
+// through a symlink resolved to, whether or not plonge scanned it,
+// and lists each skipped root with its reason.
+func writeRoots(w io.Writer, roots int, skipped []SkippedRoot, spellings []scan.Spelling, home string) {
 	fmt.Fprintf(w, "Roots: %d scanned, %d skipped\n", roots-len(skipped), len(skipped))
+	for _, sp := range spellings {
+		if sp.Root {
+			fmt.Fprintf(w, "Resolved root %s to %s\n", Tilde(sp.As, home), Tilde(sp.Path, home))
+		}
+	}
 	for _, s := range skipped {
 		fmt.Fprintf(w, "Skipped root %s: %s\n", Tilde(s.Path, home), s.Reason)
 	}
@@ -204,6 +222,44 @@ func writeSources(w io.Writer, sources []scan.Source) {
 			}
 		}
 	}
+}
+
+// UnprotectHint follows the lines of writeProtected in the output of clean
+// when a mark that plonge found protects a checkout: not a pattern,
+// and not a mark that plonge could not check.
+const UnprotectHint = "Run `plonge unprotect <dir>` to remove a mark; a protect pattern can still protect the checkout."
+
+// writeProtected prints one line for each protected checkout,
+// with the number of caches kept, the note, and the mark or pattern,
+// and reports whether a mark that plonge found protects one of them.
+func writeProtected(w io.Writer, list []scan.Protection, home string) (marked bool) {
+	for _, p := range list {
+		note := ""
+		if p.Note != "" {
+			note = " (" + p.Note + ")"
+		}
+		why := p.Error
+		switch {
+		case p.Error != "":
+		case p.Mark != "":
+			why = "mark at " + Tilde(p.Mark, home)
+		case p.Pattern != "":
+			why = "protect lists " + p.Pattern
+		}
+		if p.Mark != "" && p.Error == "" {
+			marked = true
+		}
+		repo := Tilde(p.Repository, home)
+		if len(p.Spellings) > 0 {
+			as := make([]string, len(p.Spellings))
+			for i, sp := range p.Spellings {
+				as[i] = Tilde(sp, home)
+			}
+			repo += " (as " + strings.Join(as, ", ") + ")"
+		}
+		fmt.Fprintf(w, "Protected %s: %s kept%s; %s\n", repo, plural(p.Caches, "cache"), note, why)
+	}
+	return marked
 }
 
 // WriteRefusals lists the caches, or the folders of a global rule,
@@ -362,7 +418,10 @@ func WriteClean(w io.Writer, r clean.Result, home string) error {
 	if r.Failed > 0 {
 		fmt.Fprintf(w, "Failed: %d\n", r.Failed)
 	}
-	writeRoots(w, r.Roots, r.SkippedRoots, home)
+	writeRoots(w, r.Roots, r.SkippedRoots, r.Spellings, home)
+	if writeProtected(w, r.Protected, home) {
+		fmt.Fprintln(w, UnprotectHint)
+	}
 	WriteRefusals(w, r.Refused, home)
 	writeSources(w, r.ActivitySources)
 	var err error

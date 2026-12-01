@@ -35,10 +35,16 @@ type Options struct {
 	// It returns why the root is busy, or "" when it is not.
 	// Run calls it once per root, before the first deletion there.
 	StillBusy func(root string) string
-	// InUse, when set, asks whether a running process uses a cache.
+	// InUse, when set, asks whether a running process uses a cache
+	// through any of its paths, as scan.Candidate.Paths gives them.
 	// It returns why the cache is in use, or "" when it is not.
 	// Run calls it before it checks and deletes each cache.
-	InUse func(path string) string
+	InUse func(paths []string) string
+	// ProtectPatterns, when set, reads the protect patterns again.
+	// Run calls it for each cache after the other checks before deletion,
+	// as scan.VerifyWith describes, and skips the cache when it fails.
+	// Without it, Verify applies the patterns of the scan.
+	ProtectPatterns func() ([]string, error)
 }
 
 // Item is one selected cache and what happened to it.
@@ -84,6 +90,12 @@ type Result struct {
 	// which plonge did not scan.
 	Roots        int                `json:"roots"`
 	SkippedRoots []scan.SkippedRoot `json:"skipped_roots"`
+	// Protected lists the protected checkouts whose caches the scan kept;
+	// those caches are not in Items, the totals, or Refused.
+	Protected []scan.Protection `json:"protected"`
+	// Spellings map the roots that were given through a symlink
+	// to the physical paths that the result shows.
+	Spellings []scan.Spelling `json:"spellings"`
 	// Refused lists the caches that the scan refused
 	// because a running process uses them, or they are or hold a Git repository.
 	Refused []scan.Refusal `json:"refused"`
@@ -104,14 +116,16 @@ type planned struct {
 // sizes holds one slice per root, in the order of the candidates.
 func Run(ctx context.Context, roots []scan.Root, sizes [][]int64, opts Options) Result {
 	res := Result{Applied: opts.Apply, Items: []Item{}, Errors: []string{}, Refused: []scan.Refusal{}, ActivitySources: []scan.Source{},
-		Roots: len(roots), SkippedRoots: []scan.SkippedRoot{}}
+		Roots: len(roots), SkippedRoots: []scan.SkippedRoot{}, Protected: []scan.Protection{}, Spellings: []scan.Spelling{}}
 	var plan []planned
 	for i, root := range roots {
+		res.Spellings = append(res.Spellings, root.Spellings...)
 		if root.Skipped != "" {
 			res.SkippedRoots = append(res.SkippedRoots, scan.SkippedRoot{Path: root.Path, Reason: root.Skipped})
 			continue
 		}
 		res.Errors = append(res.Errors, root.Errors...)
+		res.Protected = scan.AddProtected(res.Protected, root.Protected...)
 		res.Refused = append(res.Refused, root.Refused...)
 		quiet := scan.Quiet(root.LastActivity, opts.Now, opts.QuietHours)
 		for j, c := range root.Candidates {
@@ -151,10 +165,10 @@ func Run(ctx context.Context, roots []scan.Root, sizes [][]int64, opts Options) 
 			}
 			if reason := busy[p.root]; reason != "" {
 				p.item.Status, p.item.Reason = Skipped, reason
-			} else if reason := inUse(opts, p.item.Path); reason != "" {
+			} else if reason := inUse(opts, p.cand); reason != "" {
 				p.item.Status, p.item.Reason = Skipped, reason
 			} else {
-				apply(ctx, &p)
+				apply(ctx, &p, opts.ProtectPatterns)
 			}
 		}
 		res.Items = append(res.Items, p.item)
@@ -169,26 +183,37 @@ func Run(ctx context.Context, roots []scan.Root, sizes [][]int64, opts Options) 
 	return res
 }
 
-func inUse(opts Options, path string) string {
+func inUse(opts Options, c scan.Candidate) string {
 	if opts.InUse == nil {
 		return ""
 	}
-	return opts.InUse(path)
+	paths, err := c.Paths()
+	if err != nil {
+		return "cannot tell every path of the cache, so cannot check its processes: " + err.Error()
+	}
+	return opts.InUse(paths)
 }
 
 // SnapshotAge is how old a process snapshot can be before InUseChecker takes another.
 const SnapshotAge = 10 * time.Second
 
-// InUseChecker returns a function for Options.InUse that asks insp.
+// InUseChecker returns a function that asks insp whether a process uses path.
 // It takes a snapshot at its first call, and another at a later call
 // only when the last one is older than SnapshotAge.
 // When a snapshot fails, every call until the next one returns the error,
 // so the caches are skipped.
 func InUseChecker(ctx context.Context, insp procs.Inspector, now func() time.Time) func(path string) string {
+	check := InUsePathsChecker(ctx, insp, now)
+	return func(path string) string { return check([]string{path}) }
+}
+
+// InUsePathsChecker is InUseChecker for Options.InUse: it asks whether
+// a process uses any of the paths of one cache, and names the first one used.
+func InUsePathsChecker(ctx context.Context, insp procs.Inspector, now func() time.Time) func(paths []string) string {
 	var snap *procs.Snapshot
 	var err error
 	var taken time.Time
-	return func(path string) string {
+	return func(paths []string) string {
 		if t := now(); taken.IsZero() || t.Sub(taken) > SnapshotAge {
 			snap, err = insp.Snapshot(ctx)
 			taken = t
@@ -196,15 +221,18 @@ func InUseChecker(ctx context.Context, insp procs.Inspector, now func() time.Tim
 		if err != nil {
 			return "cannot list processes: " + err.Error()
 		}
-		if ms := snap.Find([]string{path})[filepath.Clean(path)]; len(ms) > 0 {
-			return procs.Reason(path, ms)
+		found := snap.Find(paths)
+		for _, p := range paths {
+			if ms := found[filepath.Clean(p)]; len(ms) > 0 {
+				return procs.Reason(p, ms)
+			}
 		}
 		return ""
 	}
 }
 
-func apply(ctx context.Context, p *planned) {
-	reason, err := scan.Verify(ctx, p.root, p.cand)
+func apply(ctx context.Context, p *planned, patterns func() ([]string, error)) {
+	reason, err := scan.VerifyWith(ctx, p.root, p.cand, patterns)
 	if err != nil {
 		p.item.Status, p.item.Reason = Failed, err.Error()
 		return

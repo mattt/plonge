@@ -27,12 +27,19 @@ func parallel(n int, fn func(i int)) {
 	wg.Wait()
 }
 
-// Run scans each root and returns the results in the order of roots.
-func Run(ctx context.Context, roots []string, r rules.Rules) []Root {
+// Run scans each root and returns the results in the order of roots,
+// without the candidates in protected checkouts; see Protect.
+// The roots must be physical paths, as ResolveRoots returns them,
+// and spellings the paths through which they were given.
+// Each root gets the spellings of the folders at or below it,
+// and the protect patterns match every spelling of a checkout.
+func Run(ctx context.Context, roots []string, r rules.Rules, spellings []Spelling) []Root {
 	out := make([]Root, len(roots))
 	parallel(len(roots), func(i int) {
 		out[i] = Detect(ctx, roots[i], r)
+		out[i].Spellings = spellingsWithin(roots[i], spellings)
 	})
+	Protect(out, r.Protect, spellings)
 	return out
 }
 

@@ -24,6 +24,18 @@ type Candidate struct {
 	// refuse lists paths, relative to Path, at which an entry makes plonge
 	// refuse the candidate, from the rule's refuse_inside entry.
 	refuse []string
+	// guards are the checkouts that hold the candidate, from the root's
+	// checkout inward. Verify checks again that none of them is protected.
+	guards []*checkout
+	// patterns are the rules' protect patterns.
+	patterns []string
+	// managed holds the SwiftPM checkouts that Measure let through.
+	managed *managedSnapshot
+	// spellings are the given paths of all roots, which the patterns match.
+	spellings []Spelling
+	// chains are the chains of checkouts of every candidate, from any root,
+	// that is the same folder on disk as this one, its own included.
+	chains []observedChain
 }
 
 // Refusal is a candidate that plonge must not delete, and why.
@@ -49,6 +61,12 @@ type Root struct {
 	Skipped    string // why the root was skipped, or empty
 	Candidates []Candidate
 	Errors     []string // Git failures; the candidates they affect are left out
+	// Spellings are the paths through which the user or mise gave
+	// this root or folders below it, when they differ from the physical ones.
+	Spellings []Spelling
+	// Protected lists the checkouts whose caches Protect left out,
+	// one entry for each checkout, with the number of caches.
+	Protected []Protection
 	// Refused lists the candidates that RefuseUsed left out
 	// because a running process uses them,
 	// and the ones that Measure left out
@@ -85,6 +103,9 @@ type Source struct {
 
 // Detect walks root and returns the candidates that Git ignores
 // and that hold no tracked files.
+// It finds the checkouts that hold each candidate;
+// call Protect on the results of all roots, as Run does,
+// to leave out the candidates in protected checkouts.
 // Call Measure on the result to size the candidates
 // and to refuse the ones that hold a Git repository or a refuse_inside path.
 // It does not follow symlinks, does not enter a directory in the skip list,
@@ -96,17 +117,27 @@ func Detect(ctx context.Context, root string, r rules.Rules) Root {
 		res.Skipped = "not a directory"
 		return res
 	}
-	out, _, err := git(ctx, root, nil, "rev-parse", "--show-toplevel", "--git-path", "logs/HEAD", "--git-path", "HEAD")
+	rootCk, err := discover(ctx, root)
 	if err != nil {
-		res.Skipped = "not in a Git work tree"
+		// Skip a root only as "not in a Git work tree" when Git proves it;
+		// a Git that refuses a checkout, as for dubious ownership, does not.
+		if inside, why := InRepository(ctx, root); why != nil {
+			res.Skipped = "cannot tell whether it is in a Git work tree: " + why.Error()
+		} else if inside {
+			res.Skipped = "cannot use its Git checkout: " + err.Error()
+		} else {
+			res.Skipped = "not in a Git work tree"
+		}
 		return res
 	}
-	if lines := strings.Split(strings.TrimSpace(string(out)), "\n"); len(lines) == 3 {
-		res.LastActivity = lastActivity(root, lines[1:])
+	out, _, err := git(ctx, root, nil, "rev-parse", "--path-format=absolute", "--git-path", "logs/HEAD", "--git-path", "HEAD")
+	if lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"); err == nil && len(lines) == 2 {
+		res.LastActivity = lastActivity(root, lines)
 		if !res.LastActivity.IsZero() {
 			res.ActivitySource = SourceGit
 		}
 	}
+	chains := newChains(ctx, root, rootCk)
 
 	found, repos := walk(root, r)
 	byRepo := map[string][]Candidate{}
@@ -125,7 +156,10 @@ func Detect(ctx context.Context, root string, r rules.Rules) Root {
 			res.Errors = append(res.Errors, err.Error())
 			continue
 		}
-		res.Candidates = append(res.Candidates, kept...)
+		for _, c := range kept {
+			c.guards = chains.chain(c.Path, repos)
+			res.Candidates = append(res.Candidates, c)
+		}
 	}
 	return res
 }
@@ -159,7 +193,8 @@ func walk(root string, r rules.Rules) ([]Candidate, []string) {
 		if key != "" {
 			// A path rule such as vendor/bundle keys its entries by the whole path,
 			// not by the directory's own name.
-			found = append(found, Candidate{Path: path, Rule: rule, key: key, refuse: r.RefuseInside[key]})
+			found = append(found, Candidate{Path: path, Rule: rule, key: key, refuse: r.RefuseInside[key],
+				patterns: r.Protect, managed: &managedSnapshot{}})
 			return fs.SkipDir
 		}
 		if slices.Contains(r.Skip, name) {

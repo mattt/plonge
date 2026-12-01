@@ -298,3 +298,28 @@ func TestClaudeConfigDirAndMissing(t *testing.T) {
 		t.Errorf("source = %+v", s)
 	}
 }
+
+// TestClaudeActivityThroughSpelling finds the transcripts of an agent that
+// worked in a root through the path that the user gave, such as a symlink,
+// when the scan works on the physical path.
+func TestClaudeActivityThroughSpelling(t *testing.T) {
+	noPaseo(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	home := t.TempDir()
+	projects := filepath.Join(home, ".claude", "projects")
+	now := time.Now().Truncate(time.Second)
+	old := now.Add(-72 * time.Hour)
+	recent := now.Add(-time.Hour)
+	physical := filepath.Join(home, "srv", "app")
+	given := filepath.Join(home, "alias", "app")
+	transcript(t, projects, filepath.Join(given, "web"), "a.jsonl", recent)
+
+	roots := []scan.Root{{
+		Path: physical, LastActivity: old, ActivitySource: "git",
+		Spellings: []scan.Spelling{{Path: physical, As: given}},
+	}}
+	Apply(context.Background(), roots, home, now)
+	if !roots[0].LastActivity.Equal(recent) || roots[0].ActivitySource != SourceClaude {
+		t.Errorf("activity %v from %q, want %v from claude", roots[0].LastActivity, roots[0].ActivitySource, recent)
+	}
+}

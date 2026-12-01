@@ -17,6 +17,14 @@ import (
 // isolateGit keeps the user's Git configuration out of the tests.
 func isolateGit(t *testing.T) {
 	t.Helper()
+	// Variables from a calling Git, such as a hook, would point the test's
+	// own Git commands at another repository.
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+		"GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_AUTHOR_NAME", "Test")

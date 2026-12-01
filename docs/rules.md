@@ -44,7 +44,7 @@ _build = ["*/rel", "*/lib/*/src"]
 
 To add rules, write them to `$XDG_CONFIG_HOME/plonge/rules.toml`
 (by default, `~/.config/plonge/rules.toml`).
-Your `names` and `skip` add to the defaults.
+Your `names`, `skip`, and `protect` add to the defaults.
 A `beside` entry in your file replaces the default entry for that name,
 and a `quiet_hours` value replaces the default.
 For example:
@@ -116,11 +116,59 @@ alone or as part of a path.
 Plonge reads mise's loaded config records from `$MISE_STATE_DIR/tracked-configs`,
 `$XDG_STATE_HOME/mise/tracked-configs`, or `~/.local/state/mise/tracked-configs`.
 It skips global and system configs and unreadable or broken links.
+A config counts as global when its folder is the home directory
+or mise's config directory, compared also with symlinks resolved and by
+identity on disk, so a config reached through a symlink to the home
+directory, or one that is itself a symlink to a dotfiles checkout, is skipped.
 `--root` adds a root, and `--no-mise` uses only the roots you give;
 `--no-mise` requires at least one `--root`.
 Plonge skips a root outside a Git work tree,
 but still scans separately listed roots inside it.
-It removes duplicate roots and roots already covered by another Git work tree root.
+Plonge works on physical paths: before it scans, it resolves each root's
+symlinks, and it reports, measures, checks, and deletes caches
+at the resolved paths.
+Two roots that resolve to the same physical path are one root,
+and a root inside another Git work tree root is covered by it,
+also when one of them was given through a symlink.
+Two roots that reach the same folder on disk by different physical paths,
+such as a bind mount, or another case of the name on a file system
+that ignores case, stay two roots, because each path can have
+other checkouts around it; Plonge scans both and then treats each cache
+that they share as one cache, as the next paragraphs describe.
+Plonge skips a root that it cannot resolve for a reason other than
+that it does not exist, such as a folder that it cannot read.
+When a root was given through a symlink, the report says what it
+resolved to, whether or not Plonge scanned it,
+and `--json` lists the pair in `spellings` with `root` true:
+
+```console
+Roots: 1 scanned, 0 skipped
+Resolved root ~/alias/app to ~/srv/app
+```
+
+`spellings` also lists each folder above a root whose path through
+a symlink differs from its physical path, with `root` false,
+so that a pattern can match a checkout through any of those folders.
+
+Plonge also uses each given path to find Claude Code activity,
+to match `protect` patterns, and to match the paths on command lines
+when it checks which caches running processes use.
+
+Plonge skips a root as "not in a Git work tree" only when Git shows that it is not
+in one. When Git fails, as when it refuses a checkout that another user owns,
+Plonge skips the root with Git's error and does not let that root cover
+the roots inside it; their caches are then kept, as
+[Protected checkouts](#protected-checkouts) describes.
+
+When two roots reach one cache, Plonge decides about it once,
+by the identity of its folder on disk: a running process that uses
+the cache through any path keeps every copy, Plonge measures and counts
+it once, and `clean` selects it once, in the root that is least ready
+for cleanup: a busy root, else one with unknown activity,
+else the one with the newest activity.
+Plonge also compares the working directory of each Paseo agent
+with a root by identity, so an agent that works in the root
+through another path still makes it busy.
 Nested repositories use their own Git checks but share the root's activity status.
 The scan does not follow directory symlinks or enter a matched cache.
 Project cleanup can make read-only files and directories writable to remove them.
@@ -159,6 +207,11 @@ a virtual environment's `bin/python` is a symlink to the base interpreter,
 so a process started from `.venv/bin/python` runs the interpreter's file,
 and only its command line names `.venv`.
 Command-line paths are not resolved through symlinks for the same reason.
+So that a process that names a cache through a root given through a symlink,
+such as `/alias/app/.venv/bin/python` for `/srv/app/.venv`, still counts,
+Plonge checks each cache at its physical path and at its path through
+each root that you or mise gave, both when it lists caches and before
+each deletion.
 A cache path that is or is inside a symlink
 also matches the paths at its resolved location.
 
@@ -209,6 +262,277 @@ The check has these limits:
 
 Global rules do not use this check,
 except the [temporary directory rule](#temporary-directory).
+
+## Protected checkouts
+
+The process check does not keep a service's caches
+while the service restarts, crashes and waits to start again, or deploys,
+because then no process holds its files.
+To keep them, protect the service's Git checkout with a mark,
+or list a pattern that matches the checkout in your rules file.
+Plonge keeps every project cache in a protected checkout,
+whatever the project's activity.
+`--include-active` and the other `clean` options do not override this.
+
+### Marks
+
+`plonge protect [<dir>]` marks the checkout that holds `<dir>`,
+or the current directory, and prints the path of the mark:
+
+```console
+$ plonge protect /srv/bot --note bot.service
+Protected /srv/bot: mark at /srv/bot/.git/plonge-protect
+```
+
+The mark is a file named `plonge-protect` in the work tree's own Git directory,
+the path that `git rev-parse --git-path plonge-protect` prints:
+`.git/plonge-protect` in a main checkout,
+and `.git/worktrees/<name>/plonge-protect` in the main repository
+for a linked worktree.
+Plonge asks Git for that directory as an absolute path
+with symlinks resolved, so the report can show the mark in that form.
+`git clean` does not remove the mark, because it is in the Git directory.
+A mark on a main checkout does not cover its linked worktrees;
+protect each worktree that a service runs from.
+
+With `--note`, the mark holds the note as its one line,
+and the report shows it.
+A note is UTF-8 text of at most 200 characters, without control characters.
+Plonge reads at most 800 bytes of a mark, shows only its first line,
+leaves out control characters and incomplete characters,
+and cuts the note after 200 characters.
+Running `plonge protect` again without `--note` keeps the note.
+To set a note on an existing mark, Plonge writes a new file beside the mark
+and renames it over the mark, so the mark is never a partial file;
+it does so even when the note is the same, and keeps the mark's mode.
+A first mark is created as any new file is, with the mode
+that your umask leaves of `0644`.
+
+`plonge unprotect [<dir>]` removes the mark and prints its path,
+then says whether the checkout is still protected:
+
+```console
+$ plonge unprotect /srv/bot
+Removed the mark at /srv/bot/.git/plonge-protect
+Still protected /srv/bot: protect lists /srv/*
+```
+
+`unprotect` applies the patterns to the paths of the checkout that it can see:
+the directory as you gave it, the path that Git prints, and the physical path.
+When a negation decides for those paths, it names the negation;
+when no pattern matches, it names the paths:
+
+```console
+$ plonge unprotect /srv/bot
+Removed the mark at /srv/bot/.git/plonge-protect
+Not protected by a pattern at /srv/bot: protect lists !/srv/bot, which excludes it
+$ plonge unprotect /srv/web
+No mark at /srv/web/.git/plonge-protect
+No protect pattern matches /srv/web
+```
+
+A scan can still match a pattern for another spelling of the checkout,
+through a root given through a symlink, which `unprotect` does not see.
+
+Both commands need a directory in a Git work tree.
+Running `plonge protect` again without `--note`,
+or `plonge unprotect` again, changes nothing.
+When `unprotect` cannot read the rules or ask Git about the checkout,
+it says that it cannot tell whether a pattern still protects the checkout,
+and exits with status 1.
+They run Git in `<dir>` as given, so the file system follows its symlinks
+and `..` elements in order: `link/..` is the parent of the link's target.
+`protect` without `--note` creates a mark only when none is there,
+so it cannot replace a note that another `protect` writes at the same time.
+The MCP server has neither command.
+
+Plonge does not parse the mark, and it fails closed:
+a checkout is unprotected only when `lstat` reports that the mark does not exist.
+A mark that is a directory, a symlink, or a named pipe,
+or that Plonge cannot check, protects the checkout.
+Plonge reads a note without following a symlink or waiting on a named pipe,
+and only from a regular file.
+
+### Patterns
+
+To protect checkouts that do not exist yet, such as each new release,
+list patterns in `protect`:
+
+```toml
+protect = ["/srv/**", "!/srv/scratch", "!/srv/*-test", "bot"]
+```
+
+This protects every checkout under `/srv` except `/srv/scratch`
+and the checkouts directly in `/srv` whose names end in `-test`,
+such as `/srv/api-test`, and any checkout named `bot`.
+`!/srv/*-test` does not unprotect `/srv/team/api-test`,
+because `*` does not match `/`; `!/srv/**/*-test` does.
+
+A pattern follows the rules of `.gitignore`:
+
+- `*` matches any characters except `/`, and `?` matches one byte,
+  so a character that UTF-8 writes in two bytes, such as `é`, needs `??`.
+- Matching is case-sensitive, whatever Git's `core.ignoreCase` setting:
+  `/srv/App` does not match `/srv/app`, even on a file system that treats
+  them as the same folder. Write the pattern with the case of the path
+  that the scan finds, or use a class such as `/srv/[Aa]pp`.
+- `[...]` matches one byte of a set, such as `[abc]`,
+  a range, such as `[0-9]`, or a POSIX class, such as `[[:alpha:]]`.
+  The POSIX classes hold the same ASCII bytes as Git's,
+  so no class matches a byte of a non-ASCII character such as `é`,
+  and `[[:space:]]` matches space, tab, newline, and carriage return.
+  `[!...]` and `[^...]` match a character that is not in the set.
+  As in Git, a range is a range only from a lower to a higher character:
+  `[i-a]` matches only `i`.
+  `\` makes the next character literal.
+- `**`, or more `*`, as a whole path element matches zero or more folders;
+  at the end, as in `/srv/**`, it matches every folder inside
+  and not the folder itself.
+- A pattern that starts with `/` matches the whole path from the root:
+  `/srv/*` matches `/srv/bot` and not `/srv/bot/api` or `/srv`,
+  and `/srv/app` does not match `/srv/app2`.
+- A pattern with no `/`, other than a trailing one, matches a folder name
+  at any depth: `bot` matches `/srv/bot` and `/home/u/code/bot`.
+- A pattern that starts with `!` is a negation.
+  The last pattern that matches a checkout decides:
+  a plain pattern protects it, and a negation leaves it unprotected.
+  Use `\!` for a name that starts with `!`.
+
+One rule differs from `.gitignore`.
+Git cannot re-include a file when a pattern excludes its parent folder,
+but each protect pattern matches a checkout's own top-level folder,
+and patterns never apply to what is inside a matched folder.
+So with `protect = ["/srv/a", "!/srv/a/b"]`,
+the checkout `/srv/a/b` is not protected by a pattern,
+and a scan from the root `/srv/a/b` can select its caches.
+A scan from the root `/srv/a` still keeps them,
+because a cache is protected when any checkout between the root and the cache
+is protected, as [How Plonge applies protection](#how-plonge-applies-protection) describes,
+and `/srv/a` is.
+In the same way, `/srv/app` does not protect a separate checkout
+inside `/srv/app` when the scan starts in that checkout.
+To protect a folder and every checkout inside it,
+list both, such as `/srv/app` and `/srv/app/**`.
+
+A negation removes only the protection of patterns.
+A mark always protects its checkout, whatever the patterns say,
+and a checkout that a negation leaves unprotected gets no `Protected` line.
+
+Each entry must start with `/` or `!/`, or be a name without `/`,
+with or without `!`.
+Plonge rejects the rules file when an entry is another relative path,
+such as `srv/*`, `**/bot`, or `~/srv`, has `.` or `..` as an element,
+or has an unterminated `[` or `\`, or an unknown POSIX class,
+which Git would never match.
+It also rejects an entry that starts with `#`, which `.gitignore` reads
+as a comment; use `\#` for a name that starts with `#`.
+As Git does, it removes spaces at the end of an entry
+unless a `\` escapes them, so `"/srv/app "` is `/srv/app`
+and `"/srv/app\\ "` matches a folder whose name ends in a space.
+It removes a trailing `/` and repeated slashes.
+It keeps the order of the entries and removes an entry
+that appears again later, which does not change what the list protects.
+Your entries come after the defaults, which have none.
+
+Plonge applies the patterns to each spelling of the checkout's
+top-level folder that it knows: its physical path,
+and the same folder through each root that you or mise gave,
+even a root that holds no caches.
+For a root given as `/alias/app`, where `/alias` is a symlink to `/srv`,
+the checkout `/srv/app` is also `/alias/app`,
+a checkout at `/srv/app/vendor/lib` is also `/alias/app/vendor/lib`,
+and a root given as `/alias/app/docs`, or as `/alias/app/manual`
+where `manual` is a symlink to `docs`, makes `/srv/app` also `/alias/app`:
+Plonge compares each folder of the given path with the checkout by
+its identity on disk, not by its name.
+The checkout is protected when the patterns protect any spelling.
+A pattern matches a spelling only when a root that you or mise gave
+supplies it: `protect = ["/alias/app"]` keeps the caches of `/srv/app`
+when you scan `/alias/app`, alone or with `/srv/app`,
+but not when you scan only `/srv/app`.
+If Plonge cannot resolve the folder, or cannot compare a folder of a given
+root with it, for a reason other than that it does not exist,
+it protects the checkout, because a spelling that it missed might match.
+
+### How Plonge applies protection
+
+A cache is protected when a checkout that holds it is protected:
+its root's checkout, a checkout around the root, found from a `.git` entry
+in the root or a folder above it, or a checkout nested between the root
+and the cache. So a protected checkout also keeps the caches of a root
+that starts inside it, in a checkout of its own nested in it or not.
+Plonge looks at every folder with a `.git` entry from the root up,
+not only at the checkout that Git names for the root, because Git can
+name another one, as when a checkout's `HEAD` is damaged.
+When Git cannot use a `.git` entry in such a folder, or names another folder
+as the checkout there, Plonge cannot tell whether that checkout is protected,
+so it keeps the cache, with the error in the `Protected` line.
+When two roots reach one cache, Plonge keeps it in both
+if any chain of checkouts that a root found around it is protected,
+and before a deletion it finds each of those chains again.
+Plonge checks this first, after Git reports the cache as ignored
+and before it measures the cache or checks running processes.
+
+Right before each deletion, as its last check, after the slower Git
+and SwiftPM checks, Plonge reads the rules file again, asks Git again
+for the checkout that holds the root and the checkouts around it,
+looks again for each nested checkout between the root and the cache,
+checks again the checkouts that other roots found around the same cache,
+and checks again the SwiftPM dependency checkouts in the cache.
+It skips the cache when it cannot read the rules or find the checkouts,
+when the checkouts are not the ones of the scan,
+when a SwiftPM dependency checkout appeared, disappeared,
+or is a different repository than at the scan,
+or when one of them is protected now.
+Plonge lists the SwiftPM checkouts again after it reads the rules,
+so a dependency added during the checks counts.
+Plonge compares a checkout by its paths and by the identity on disk
+of its folder and Git directory, so a different repository
+at the same path is not the checkout of the scan.
+The patterns apply in this check, too, to every spelling of each checkout,
+including the SwiftPM dependency checkouts.
+
+A SwiftPM `.build` or `DerivedData` folder can hold dependency checkouts
+that Plonge would otherwise allow, as
+[Swift Package Manager checkouts](#swift-package-manager-checkouts) describes.
+Plonge refuses the folder when a mark or a pattern protects one of those checkouts,
+and lists it in `refused`:
+
+```console
+Refused ~/code/app/.build: contains a Git repository at checkouts/dep that is protected: mark at /Users/u/code/app/.build/checkouts/dep/.git/plonge-protect
+```
+
+The report has one line for each protected checkout,
+with the number of caches kept, which Plonge does not measure,
+the note in parentheses, and the mark or the pattern:
+
+```console
+Protected /srv/bot: 14 caches kept (bot.service); mark at /srv/bot/.git/plonge-protect
+Protected /srv/api (as /alias/api): 3 caches kept; protect lists /alias/*
+Run `plonge unprotect <dir>` to remove a mark; a protect pattern can still protect the checkout.
+```
+
+The line names the checkout's physical folder,
+and in parentheses the other spellings through which you or mise gave a root.
+When two scanned roots hold caches of the same checkout,
+there is one line, and each cache counts once.
+`clean` prints the last line once when a mark that Plonge found protects a checkout;
+it does not print it for a pattern, which `unprotect` does not remove,
+or for a mark that Plonge could not check.
+Protected caches are not in the totals or in `refused`.
+With `--json`, the report has a `protected` list of objects
+with `repository`, the checkout's physical folder, which the line shows,
+`spellings`, its other spellings, when there are any,
+`project`, the first scanned root that holds one of its caches,
+which is above the checkout when the checkout is nested in that root,
+`mark` or `pattern`, `note`, and `caches`.
+When Plonge cannot tell whether a checkout is protected,
+the object has `error`, with `mark` when Plonge could not check the mark,
+and the line ends with the error.
+
+Global rules, including the [temporary directory rule](#temporary-directory),
+do not read marks or patterns.
+Protection applies to a whole checkout; it does not protect a single cache.
 
 ## Caches that hold a Git repository
 

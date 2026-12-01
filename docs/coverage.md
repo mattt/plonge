@@ -349,6 +349,9 @@ For every row:
   A cache that a running process uses is refused,
   and if Plonge cannot list the processes, every project is busy;
   see [Caches that a running process uses](rules.md#caches-that-a-running-process-uses).
+  A cache in a checkout that `plonge protect` marked,
+  or that a `protect` pattern matches, is never selected, and no option overrides it;
+  see [Protected checkouts](rules.md#protected-checkouts).
 - `clean --global` shows global cleanup actions instead of project caches.
   Add `--apply` to run eligible prune actions.
   A prune rule's size marked `(whole cache)` is the size of its whole cache,
