@@ -265,13 +265,16 @@ func TestReadProcFS(t *testing.T) {
 }
 
 // TestSystem starts a process that works in a directory
+// whose path is not ASCII, in the C locale,
 // and checks that the system inspector finds it.
 func TestSystem(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no inspector for " + runtime.GOOS)
 	}
-	dir := filepath.Join(t.TempDir(), ".venv")
-	if err := os.Mkdir(dir, 0o755); err != nil {
+	// In the C locale, lsof escapes the bytes of é.
+	t.Setenv("LC_ALL", "C")
+	dir := filepath.Join(t.TempDir(), "café", ".venv")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sleep", "30")
@@ -299,5 +302,97 @@ func TestSystem(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("sleep (PID %d) not found: %+v", cmd.Process.Pid, ms)
+	}
+}
+
+func TestDecodeLsofName(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		exact    bool
+	}{
+		{`/code/plain`, "/code/plain", true},
+		{`/code/caf\xc3\xa9/.venv`, "/code/café/.venv", true},
+		{`/code/\xC3\xA9`, "/code/é", true},
+		{`/code/back\\slash`, `/code/back\slash`, true},
+		{`/code/lit\\x41`, `/code/lit\x41`, true},
+		{`/code/a\bb\fc\nd\re\tf`, "/code/a\bb\fc\nd\re\tf", true},
+		{`/code/del\x7f`, "/code/del\x7f", true},
+		{`/code/sp ace`, "/code/sp ace", true},
+		// A ^ that starts no control form is itself.
+		{`/code/a^b/c^`, "/code/a^b/c^", true},
+		// ^A could be 0x01 or the two characters, so only the folder counts.
+		{`/code/web/ctl^Ax/file`, "/code/web", false},
+		{`/code/web/del^?x`, "/code/web", false},
+		{`/^[x/file`, "/", false},
+		// A backslash that starts no known form.
+		{`/code/web/bad\q/file`, "/code/web", false},
+		{`/code/web/short\x4`, "/code/web", false},
+		{`/code/web/hex\xzz`, "/code/web", false},
+		{`/code/web/end\`, "/code/web", false},
+	} {
+		got, exact := decodeLsofName(tc.in)
+		if got != tc.want || exact != tc.exact {
+			t.Errorf("decodeLsofName(%q) = %q, %v; want %q, %v", tc.in, got, exact, tc.want, tc.exact)
+		}
+	}
+}
+
+// lsofEscaped is lsof -F pcLfn output in the C locale, as lsof 4.91 on macOS
+// prints it, for a process with a cache whose path is not ASCII open,
+// and one whose open file has a name with a ^ form.
+const lsofEscaped = `p700
+cnode
+Lmattt
+fcwd
+n/code/caf\xc3\xa9
+f12
+n/code/caf\xc3\xa9/node_modules/esbuild/bin/esbuild
+p800
+cpython
+Lmattt
+fcwd
+n/srv/odd^Adir/sub
+f3
+n/srv/app/.venv/lib/x^[y.so (deleted)
+`
+
+func TestLsofEscapes(t *testing.T) {
+	s := mergePS(parseLsof(strings.NewReader(lsofEscaped)), strings.NewReader(""), 0)
+	want := []Process{
+		{PID: 700, Name: "node", User: "mattt", Files: []File{
+			{UseCwd, "/code/café"},
+			{UseOpen, "/code/café/node_modules/esbuild/bin/esbuild"},
+		}},
+		{PID: 800, Name: "python", User: "mattt", Files: []File{
+			{UseUnder, "/srv"},
+			{UseUnder, "/srv/app/.venv/lib"},
+		}},
+	}
+	if !reflect.DeepEqual(s.Processes, want) {
+		t.Fatalf("processes:\n%+v\nwant\n%+v", s.Processes, want)
+	}
+
+	nm := "/code/café/node_modules"
+	venv := "/srv/app/.venv"
+	other := "/srv/other/.venv"
+	unrelated := "/home/u/.venv"
+	got := s.Find([]string{nm, venv, other, unrelated})
+	if ms := got[nm]; len(ms) != 1 || ms[0].PID != 700 || ms[0].Use != UseOpen {
+		t.Errorf("non-ASCII cache: %+v", ms)
+	}
+	// The process uses something under /srv whose name is ambiguous,
+	// so every cache under /srv is in use.
+	if ms := got[venv]; len(ms) != 1 || ms[0].PID != 800 || ms[0].Use != UseUnder {
+		t.Errorf("venv: %+v", ms)
+	}
+	if ms := got[other]; len(ms) != 1 || ms[0].PID != 800 || ms[0].Use != UseUnder {
+		t.Errorf("other cache under the folder: %+v", ms)
+	}
+	if ms := got[unrelated]; len(ms) != 0 {
+		t.Errorf("cache outside the folder: %+v", ms)
+	}
+	want800 := "in use by python (PID 800), which uses a path in /srv whose name lsof could not decode"
+	if r := Reason(venv, got[venv]); r != want800 {
+		t.Errorf("reason = %q, want %q", r, want800)
 	}
 }

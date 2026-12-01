@@ -158,6 +158,7 @@ func matchInside(dir string, elems []string) (string, error) {
 // a Git directory at any depth, which is HEAD beside objects and refs
 // or beside a commondir or gitdir entry, as sharesGitDir describes,
 // or a directory that it cannot read, which could hide either.
+// It finds .git and HEAD by lookup in each folder, as gitReason describes.
 // With a layout, it does not refuse the repositories that SwiftPM manages:
 // a .git directory directly in a checkout, a Git directory directly
 // in repositories, and, for a submodule in a checkout, a .git file
@@ -185,8 +186,13 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 			}
 			return nil
 		}
-		if guard {
-			if r := gitReason(dir, path, d, layout, &repos); r != "" {
+		if guard && d.IsDir() {
+			// The entries in dir that keep names stay, so they are not checked.
+			var kept []string
+			if path == dir {
+				kept = keep
+			}
+			if r := gitReason(dir, path, kept, layout, &repos); r != "" {
 				reason = r
 				return fs.SkipAll
 			}
@@ -281,68 +287,83 @@ func statSize(d fs.DirEntry) (fileSize, bool) {
 	return fileSize{bytes: bytes, id: id, linked: linked}, true
 }
 
-// gitReason returns why the entry at path makes dir a Git repository
+// gitReason returns why the folder at path makes dir a Git repository
 // or one that holds a Git repository, or "" when it does not.
+// It looks up .git and HEAD through the folder with gitLstat,
+// so that the file system's own name matching decides:
+// on a case-insensitive volume, a folder named .GIT is a .git folder,
+// and a file named head is a HEAD file, as Git reads them.
+// It does not look up the names in keep.
 // It adds to repos the repositories that it lets through for layout.
-func gitReason(dir, path string, d fs.DirEntry, layout *packageLayout, repos *[]managedRepo) string {
-	switch d.Name() {
-	case ".git":
-		repo := filepath.Dir(path)
+func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]managedRepo) string {
+	lstat := func(name string) (fs.FileInfo, error) { return gitLstat(path, name) }
+	if !slices.Contains(keep, ".git") {
+		info, err := lstat(".git")
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return "cannot check for Git repositories: cannot check .git: " + err.Error()
 		// A .git file or symlink can point at a repository outside the cache.
-		if d.IsDir() && layout.isCheckout(repo) {
-			*repos = append(*repos, managedRepo{path: repo, kind: checkoutRepo})
-			return ""
-		}
+		case info.IsDir() && layout.isCheckout(path):
+			*repos = append(*repos, managedRepo{path: path, kind: checkoutRepo})
 		// A submodule's .git file names a Git directory in its checkout.
 		// checkManaged refuses the file unless it is part of a submodule
 		// that passes its checks.
-		if d.Type().IsRegular() && layout.checkoutOf(repo) != "" {
-			*repos = append(*repos, managedRepo{path: repo, kind: submoduleTree})
+		case info.Mode().IsRegular() && layout.checkoutOf(path) != "":
+			*repos = append(*repos, managedRepo{path: path, kind: submoduleTree})
+		default:
+			return repoReason(dir, path, "a Git repository")
+		}
+	}
+	if slices.Contains(keep, "HEAD") {
+		return ""
+	}
+	head, err := lstat("HEAD")
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		return "cannot check for Git repositories: cannot check HEAD: " + err.Error()
+	}
+	if head.IsDir() {
+		return ""
+	}
+	shares, full, err := gitDirLayout(lstat)
+	if err != nil {
+		return "cannot check for Git repositories: " + err.Error()
+	}
+	// A Git directory that shares another one's objects and refs,
+	// such as a linked worktree's, may have neither of its own.
+	// SwiftPM makes no such directory, so the walk never lets one through.
+	if shares {
+		return repoReason(dir, path, "a Git directory")
+	}
+	if full {
+		// The walk reaches a checkout's .git directory only after
+		// it has let the checkout through.
+		if filepath.Base(path) == ".git" && layout.isCheckout(filepath.Dir(path)) {
 			return ""
 		}
-		return repoReason(dir, repo, "a Git repository")
-	case "HEAD":
-		if d.IsDir() {
+		if layout.isMirror(path) {
+			*repos = append(*repos, managedRepo{path: path, kind: mirrorRepo})
 			return ""
 		}
-		parent := filepath.Dir(path)
-		// The walk saw HEAD, so only the entries beside it decide.
-		shares, full, err := gitDirLayout(func(name string) (fs.FileInfo, error) {
-			return gitLstat(filepath.Join(parent, name))
-		})
-		if err != nil {
-			return "cannot check for Git repositories: " + err.Error()
+		// Git keeps a submodule's Git directory in .git/modules.
+		if co := layout.checkoutOf(path); co != "" && Inside(path, filepath.Join(co, ".git", "modules")) {
+			*repos = append(*repos, managedRepo{path: path, kind: submoduleDir})
+			return ""
 		}
-		// A Git directory that shares another one's objects and refs,
-		// such as a linked worktree's, may have neither of its own.
-		// SwiftPM makes no such directory, so the walk never lets one through.
-		if shares {
-			return repoReason(dir, parent, "a Git directory")
-		}
-		if full {
-			// The walk reaches a checkout's .git directory only after
-			// it has let the checkout through.
-			if filepath.Base(parent) == ".git" && layout.isCheckout(filepath.Dir(parent)) {
-				return ""
-			}
-			if layout.isMirror(parent) {
-				*repos = append(*repos, managedRepo{path: parent, kind: mirrorRepo})
-				return ""
-			}
-			// Git keeps a submodule's Git directory in .git/modules.
-			if co := layout.checkoutOf(parent); co != "" && Inside(parent, filepath.Join(co, ".git", "modules")) {
-				*repos = append(*repos, managedRepo{path: parent, kind: submoduleDir})
-				return ""
-			}
-			return repoReason(dir, parent, "a Git directory")
-		}
+		return repoReason(dir, path, "a Git directory")
 	}
 	return ""
 }
 
-// gitLstat reads the entries beside a HEAD for gitDirLayout.
-// A test replaces it to make a lookup fail.
-var gitLstat = os.Lstat
+// gitLstat looks up name in the folder at dir for gitReason.
+// A test replaces it to make a lookup fail
+// or to act as a case-insensitive volume.
+var gitLstat = func(dir, name string) (fs.FileInfo, error) {
+	return os.Lstat(filepath.Join(dir, name))
+}
 
 // gitDirLayout reports whether a directory that holds a HEAD
 // that is not a directory, whose other entries lstat reads by name,

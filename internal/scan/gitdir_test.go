@@ -86,14 +86,113 @@ func TestGitRefusalFailsClosedBesideHEAD(t *testing.T) {
 	}
 	for _, name := range []string{"objects", "refs", "commondir", "gitdir"} {
 		t.Run(name, func(t *testing.T) {
-			gitLstat = func(path string) (fs.FileInfo, error) {
-				if filepath.Base(path) == name {
-					return nil, &fs.PathError{Op: "lstat", Path: path, Err: syscall.EIO}
+			saved := gitLstat
+			gitLstat = func(dir, n string) (fs.FileInfo, error) {
+				if n == name {
+					return nil, &fs.PathError{Op: "lstat", Path: filepath.Join(dir, n), Err: syscall.EIO}
 				}
-				return os.Lstat(path)
+				return saved(dir, n)
 			}
-			t.Cleanup(func() { gitLstat = os.Lstat })
+			t.Cleanup(func() { gitLstat = saved })
 			if got := GitRefusal(dir); !strings.HasPrefix(got, "cannot check for Git repositories: cannot check "+name) {
+				t.Errorf("refusal = %q", got)
+			}
+		})
+	}
+}
+
+// makeCaseVariantRepos makes, in a new cache folder, a repository whose
+// Git directory is .GIT with head in it, and a bare repository with head,
+// whose names differ from Git's only in case.
+func makeCaseVariantRepos(t *testing.T) (cache, worktree string) {
+	t.Helper()
+	cache = t.TempDir()
+	worktree = filepath.Join(cache, "pkg")
+	for _, gitDir := range []string{filepath.Join(worktree, ".GIT"), filepath.Join(cache, "repo.git")} {
+		for _, d := range []string{"objects", "refs"} {
+			if err := os.MkdirAll(filepath.Join(gitDir, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, "head"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cache, worktree
+}
+
+// TestGitRefusalCaseInsensitiveVolume checks, on a case-insensitive volume
+// such as macOS's default APFS, that a .GIT folder and a head file,
+// which Git reads as .git and HEAD, keep a cache from deletion.
+func TestGitRefusalCaseInsensitiveVolume(t *testing.T) {
+	cache, worktree := makeCaseVariantRepos(t)
+	if _, err := os.Lstat(filepath.Join(worktree, ".git")); err != nil {
+		t.Skipf("the volume of %s is case-sensitive: %v", cache, err)
+	}
+	if got := GitRefusal(cache); got != "contains a Git repository at pkg" {
+		t.Errorf("refusal = %q", got)
+	}
+	if err := os.RemoveAll(filepath.Join(worktree, ".GIT")); err != nil {
+		t.Fatal(err)
+	}
+	if got := GitRefusal(cache); got != "contains a Git directory at repo.git" {
+		t.Errorf("refusal = %q", got)
+	}
+}
+
+// TestGitRefusalUsesLookup acts as a case-insensitive volume with an injected
+// lookup, so it runs on every volume.
+func TestGitRefusalUsesLookup(t *testing.T) {
+	cache, worktree := makeCaseVariantRepos(t)
+	saved := gitLstat
+	gitLstat = func(dir, name string) (fs.FileInfo, error) {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range ents {
+			if strings.EqualFold(e.Name(), name) {
+				return os.Lstat(filepath.Join(dir, e.Name()))
+			}
+		}
+		return nil, &fs.PathError{Op: "lstat", Path: filepath.Join(dir, name), Err: fs.ErrNotExist}
+	}
+	t.Cleanup(func() { gitLstat = saved })
+	if got := GitRefusal(cache); got != "contains a Git repository at pkg" {
+		t.Errorf("refusal = %q", got)
+	}
+	if _, reasons := GuardedSizes([]string{cache}, []bool{true}, nil); reasons[0] != "contains a Git repository at pkg" {
+		t.Errorf("GuardedSizes reason = %q", reasons[0])
+	}
+	if err := os.RemoveAll(filepath.Join(worktree, ".GIT")); err != nil {
+		t.Fatal(err)
+	}
+	if got := GitRefusal(cache); got != "contains a Git directory at repo.git" {
+		t.Errorf("refusal = %q", got)
+	}
+}
+
+// TestGitRefusalLookupFails checks that a failed lookup of .git or HEAD,
+// which could hide a repository, refuses the cache.
+func TestGitRefusalLookupFails(t *testing.T) {
+	cache := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cache, "pkg", "lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := GitRefusal(cache); got != "" {
+		t.Fatalf("refusal of a cache without Git = %q", got)
+	}
+	for _, name := range []string{".git", "HEAD"} {
+		t.Run(name, func(t *testing.T) {
+			saved := gitLstat
+			gitLstat = func(dir, n string) (fs.FileInfo, error) {
+				if n == name && filepath.Base(dir) == "lib" {
+					return nil, &fs.PathError{Op: "lstat", Path: filepath.Join(dir, n), Err: syscall.EIO}
+				}
+				return saved(dir, n)
+			}
+			t.Cleanup(func() { gitLstat = saved })
+			if got := GitRefusal(cache); !strings.HasPrefix(got, "cannot check for Git repositories: cannot check "+name+":") {
 				t.Errorf("refusal = %q", got)
 			}
 		})

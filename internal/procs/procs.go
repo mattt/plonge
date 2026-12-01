@@ -24,9 +24,13 @@ const (
 	UseCwd  = "cwd"  // the process works in the path
 	UseRoot = "root" // the process has the path as its root directory
 	UseArgs = "args" // the process names the path on its command line
+	// UseUnder is for a File whose Path is a folder, below which the process
+	// uses a path whose exact name the inspector could not read.
+	// It matches every path at, above, or below the folder.
+	UseUnder = "under"
 )
 
-var useRank = map[string]int{UseRuns: 0, UseOpen: 1, UseCwd: 2, UseRoot: 3, UseArgs: 4}
+var useRank = map[string]int{UseRuns: 0, UseOpen: 1, UseCwd: 2, UseRoot: 3, UseArgs: 4, UseUnder: 5}
 
 // File is a path that a process uses, and how.
 type File struct {
@@ -66,6 +70,7 @@ type Match struct {
 // Each process appears once per path, with its most specific use.
 // A path matches its own entries and, when it is or is inside a symlink,
 // the entries at its resolved path.
+// A File with UseUnder also matches the paths below its folder.
 // A path with no users is not in the result.
 func (s *Snapshot) Find(paths []string) map[string][]Match {
 	// Two paths can share a key, such as a path and a symlink to it.
@@ -94,12 +99,25 @@ func (s *Snapshot) Find(paths []string) map[string][]Match {
 			if !filepath.IsAbs(f.Path) {
 				continue
 			}
+			match := func(path string) {
+				m, seen := best[path]
+				if !seen || useRank[f.Use] < useRank[m.Use] {
+					best[path] = Match{PID: proc.PID, Name: proc.Name, User: proc.User, Use: f.Use, Path: f.Path}
+				}
+			}
+			if f.Use == UseUnder {
+				folder := filepath.Clean(f.Path)
+				for key, ps := range keys {
+					if key != folder && within(key, folder) {
+						for _, path := range ps {
+							match(path)
+						}
+					}
+				}
+			}
 			for p := filepath.Clean(f.Path); len(p) >= minLen; p = filepath.Dir(p) {
 				for _, path := range keys[p] {
-					m, seen := best[path]
-					if !seen || useRank[f.Use] < useRank[m.Use] {
-						best[path] = Match{PID: proc.PID, Name: proc.Name, User: proc.User, Use: f.Use, Path: f.Path}
-					}
+					match(path)
 				}
 				if p == "/" {
 					break
@@ -132,6 +150,8 @@ func Reason(path string, ms []Match) string {
 		how = "which works in " + what
 	case UseRoot:
 		how = "whose root directory is " + what
+	case UseUnder:
+		how = "which uses a path in " + m.Path + " whose name lsof could not decode"
 	default:
 		how = "whose command line names " + what
 	}
@@ -154,6 +174,11 @@ func relative(path, used string) string {
 		}
 	}
 	return used
+}
+
+// within reports whether path is below folder; both must be clean.
+func within(path, folder string) bool {
+	return folder == "/" || strings.HasPrefix(path, folder+"/")
 }
 
 func resolved(path string) string {

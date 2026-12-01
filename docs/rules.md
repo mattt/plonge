@@ -234,8 +234,15 @@ Refused ~/code/web/node_modules: in use by node (PID 911), which has esbuild/bin
 
 With `--json`, the entry in `refused` also has `processes`,
 a list of objects with `pid`, `name`, `user`, `use`, and `path`.
-`use` is `runs`, `open`, `cwd`, `root`, or `args`,
+`use` is `runs`, `open`, `cwd`, `root`, `args`, or `under`,
 and `path` is the path that the process uses.
+On macOS, Plonge runs `lsof` in the C locale and decodes the escaped forms
+that it prints for bytes outside printable ASCII, such as `\xc3\xa9` for `é`.
+`lsof` prints a control character such as 0x01 as `^A`,
+which is also how a name with the two characters `^A` reads,
+so Plonge cannot tell which one the name holds.
+For such a name, `use` is `under`, and `path` is the deepest folder that
+Plonge can decode; every cache at, above, or below that folder counts as in use.
 
 If Plonge cannot list the processes,
 because `lsof` or `ps` is missing, fails, or takes more than 30 seconds,
@@ -546,9 +553,14 @@ Git directory in `.git/worktrees/<name>` does.
 Git's repository layout documentation (`gitrepository-layout`) describes
 these files: such a directory can share its objects and refs
 with another repository and have none of its own.
-Plonge also refuses the cache when it cannot read one of these names
-beside a `HEAD`, for a reason other than a missing entry,
-because that entry could make the folder a Git directory.
+Plonge looks up `.git` and `HEAD` in each folder by name,
+so the volume's own name matching decides, as it does for Git:
+on a case-insensitive volume, such as the default on macOS,
+a `.GIT` folder or a `head` file counts.
+Plonge also refuses the cache when it cannot look up `.git` or `HEAD`
+in a folder, or one of the other names beside a `HEAD`,
+for a reason other than a missing entry,
+because that entry could make the folder a Git repository or a Git directory.
 It also refuses a cache with a directory it cannot read,
 because that directory could hide a repository.
 It checks while measuring the cache and again before deletion,

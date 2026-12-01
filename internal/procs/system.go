@@ -47,8 +47,9 @@ func lookTool(name string) (string, error) {
 	return "", fmt.Errorf("%s is not installed", name)
 }
 
-// run runs a tool and returns its output; a nonzero exit is an error.
-func run(ctx context.Context, name string, args ...string) ([]byte, error) {
+// run runs a tool, with env added to Plonge's environment,
+// and returns its output; a nonzero exit is an error.
+func run(ctx context.Context, env []string, name string, args ...string) ([]byte, error) {
 	path, err := lookTool(name)
 	if err != nil {
 		return nil, err
@@ -58,6 +59,9 @@ func run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, path, args...)
 	// A child process that keeps the output open must not outlast the timeout.
 	cmd.WaitDelay = time.Second
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -89,11 +93,14 @@ func runLsofPS(ctx context.Context, self int) (*Snapshot, error) {
 	// +c 0 prints whole command names,
 	// and -F prints the process ID, command, login name, and each file's
 	// descriptor and name, one field to a line.
-	lsof, err := run(ctx, "lsof", "-w", "-n", "-P", "+c", "0", "-F", "pcLfn")
+	// LC_ALL=C makes lsof print each byte outside printable ASCII
+	// in an escaped form that decodeLsofName reverses,
+	// whatever the user's locale is.
+	lsof, err := run(ctx, []string{"LC_ALL=C"}, "lsof", "-w", "-n", "-P", "+c", "0", "-F", "pcLfn")
 	if err != nil {
 		return nil, err
 	}
-	ps, err := run(ctx, "ps", "-axww", "-o", "pid=,user=,args=")
+	ps, err := run(ctx, nil, "ps", "-axww", "-o", "pid=,user=,args=")
 	if err != nil {
 		return nil, err
 	}
@@ -106,10 +113,12 @@ type lsofProcess struct {
 	cwd string
 }
 
-// parseLsof reads the output of lsof -F pcLfn.
+// parseLsof reads the output of lsof -F pcLfn in the C locale.
 // A cwd descriptor is the working directory, rtd the root directory,
 // and the first txt the executable; later txt entries are mapped files.
 // Every other descriptor with an absolute name is an open file.
+// A name that decodeLsofName cannot decode exactly becomes
+// a File with UseUnder and the deepest folder that it can decode.
 func parseLsof(r io.Reader) []*lsofProcess {
 	var procs []*lsofProcess
 	var cur *lsofProcess
@@ -148,18 +157,23 @@ func parseLsof(r io.Reader) []*lsofProcess {
 			if !filepath.IsAbs(val) {
 				continue
 			}
-			name := trimDeleted(val)
+			name, exact := decodeLsofName(trimDeleted(val))
 			use := UseOpen
 			switch fd {
 			case "cwd":
 				use = UseCwd
-				cur.cwd = name
+				if exact {
+					cur.cwd = name
+				}
 			case "rtd":
 				use = UseRoot
 			case "txt":
 				if !ranTxt {
 					use, ranTxt = UseRuns, true
 				}
+			}
+			if !exact {
+				use = UseUnder
 			}
 			if use == UseRoot && name == "/" {
 				continue
@@ -168,6 +182,73 @@ func parseLsof(r io.Reader) []*lsofProcess {
 		}
 	}
 	return procs
+}
+
+// decodeLsofName returns the bytes of a name that lsof printed
+// in the C locale, where it escapes each byte that isprint(3) rejects.
+// lsof 4.91 on macOS prints a backslash as \\, a backspace, form feed,
+// newline, carriage return, or tab as \b, \f, \n, \r, or \t,
+// another control character as ^ and the character 0x40 above it, such as ^A,
+// and any other byte as \x and two hexadecimal digits, such as \xc3.
+// It does not escape a ^ in a name, so ^A can be 0x01 or the two characters.
+// A ^? form, which lsof's source uses for one byte, is treated the same way.
+//
+// exact is false when the name has a ^ form, which could be either,
+// or a backslash that starts no known form.
+// Then name is the deepest folder whose path decodes exactly,
+// so that the caller can count every path under it as in use.
+func decodeLsofName(s string) (name string, exact bool) {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '^' && i+1 < len(s) && (s[i+1] == '?' || s[i+1] >= '@' && s[i+1] <= '_'):
+			return lsofFolder(b), false
+		case c != '\\':
+			b = append(b, c)
+			continue
+		}
+		if i+1 >= len(s) {
+			return lsofFolder(b), false
+		}
+		i++
+		switch s[i] {
+		case '\\':
+			b = append(b, '\\')
+		case 'b':
+			b = append(b, '\b')
+		case 'f':
+			b = append(b, '\f')
+		case 'n':
+			b = append(b, '\n')
+		case 'r':
+			b = append(b, '\r')
+		case 't':
+			b = append(b, '\t')
+		case 'x':
+			if i+2 >= len(s) {
+				return lsofFolder(b), false
+			}
+			n, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
+			if err != nil {
+				return lsofFolder(b), false
+			}
+			b = append(b, byte(n))
+			i += 2
+		default:
+			return lsofFolder(b), false
+		}
+	}
+	return string(b), true
+}
+
+// lsofFolder returns the folder that holds the partly decoded path b,
+// or / when b is in the root folder.
+func lsofFolder(b []byte) string {
+	if i := bytes.LastIndexByte(b, '/'); i > 0 {
+		return string(b[:i])
+	}
+	return "/"
 }
 
 // mergePS adds the command lines from ps -o pid=,user=,args= to procs.
