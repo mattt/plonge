@@ -109,7 +109,7 @@ func TestTmpDirDeletesAStaleClaudeSession(t *testing.T) {
 	}
 
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if o.Status != Ran || o.Command != tmpCommand(2) {
+	if o.Status != Ran || o.Command != tmpCommand(2, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, claude, map[string]bool{
@@ -149,7 +149,7 @@ func TestTmpDirKeepsAClaudeSessionWithAnOpenFile(t *testing.T) {
 	}
 
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if o.Status != Ran || o.Command != tmpCommand(2) {
+	if o.Status != Ran || o.Command != tmpCommand(2, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, session, map[string]bool{
@@ -185,7 +185,7 @@ func TestTmpDirDeletesOldScratchpadEntriesOfARecentSession(t *testing.T) {
 	}
 
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if o.Status != Ran || o.Command != tmpCommand(1) {
+	if o.Status != Ran || o.Command != tmpCommand(1, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, session, map[string]bool{
@@ -226,7 +226,7 @@ func TestTmpDirRefusesAClaudeSessionWhoseParentBecameASymlink(t *testing.T) {
 		if got := refusedRels(t, o.Entry, tmp); !maps.Equal(got, want) {
 			t.Errorf("refused = %q, want %q", got, want)
 		}
-		if o.Command != tmpCommand(0) {
+		if o.Command != tmpCommand(0, "") {
 			t.Errorf("outcome = %+v", o)
 		}
 		checkKept(t, victim, map[string]bool{sessionA + "/scratchpad/keep": true})
@@ -272,7 +272,7 @@ func TestTmpDirLeavesClaudeFoldersOfOtherUsers(t *testing.T) {
 			// A listed folder of another user is refused when the rule applies.
 			e.stale = []string{filepath.Join(tmp, other), filepath.Join(tmp, other, "-Users-them-app", sessionA)}
 			o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
-			if o.Command != tmpCommand(0) || len(o.RefusedFolders) != 2 {
+			if o.Command != tmpCommand(0, "") || len(o.RefusedFolders) != 2 {
 				t.Errorf("outcome = %+v", o)
 			}
 			checkKept(t, tmp, map[string]bool{other + "/-Users-them-app/" + sessionA + "/scratchpad/old": true})
@@ -290,7 +290,7 @@ func TestTmpDirApplyRefusesPathsOutsideTheShape(t *testing.T) {
 	// A listed entry that the rule would not select is refused when it applies.
 	e.stale = []string{filepath.Join(project, "not-a-session"), filepath.Join(project, sessionA, "tasks")}
 	o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
-	if o.Command != tmpCommand(0) || len(o.RefusedFolders) != 2 {
+	if o.Command != tmpCommand(0, "") || len(o.RefusedFolders) != 2 {
 		t.Errorf("outcome = %+v", o)
 	}
 	for _, f := range o.RefusedFolders {
@@ -325,6 +325,150 @@ func TestTmpShape(t *testing.T) {
 	}
 }
 
+// secondRoot makes a directory beside the fake temporary directory
+// and a symlink to it, as /tmp is a symlink to /private/tmp on macOS,
+// and makes the symlink the rule's second directory.
+// It returns the resolved directory.
+func secondRoot(t *testing.T, r *Runner) string {
+	t.Helper()
+	dir := filepath.Join(r.Home, "private-tmp")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(r.Home, "tmp-link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = link, dir
+	return dir
+}
+
+func TestTmpDirReadsClaudeInTheSecondDirectory(t *testing.T) {
+	r, tmp, _ := tmpSetup(t)
+	second := secondRoot(t, &r)
+	project := filepath.Join(second, claudeName(), "-Users-me-app")
+	mkfile(t, filepath.Join(project, sessionA, "scratchpad", "old"), "x")
+	mkfile(t, filepath.Join(project, sessionB, "scratchpad", "old"), "x")
+	mkfile(t, filepath.Join(project, sessionB, "scratchpad", "new"), "x")
+	touchRecent(t, r, filepath.Join(project, sessionB, "scratchpad", "new"))
+	// Other entries in the second directory stay, however old they are.
+	mkfile(t, filepath.Join(second, "other-old", "file"), "x")
+	mkfile(t, filepath.Join(second, "old-file"), "x")
+	mkfile(t, filepath.Join(tmp, "old-file"), "x")
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	want := []string{filepath.Join(tmp, "old-file"), filepath.Join(project, sessionA), filepath.Join(project, sessionB, "scratchpad", "old")}
+	if !slices.Equal(e.stale, want) {
+		t.Errorf("stale = %q, want %q", e.stale, want)
+	}
+	wantRefused := map[string]string{sessionB: "holds scratchpad/new, which changed in the last 24 hours"}
+	if got := refusedReasons(e); !maps.Equal(got, wantRefused) {
+		t.Errorf("refused = %q, want %q", got, wantRefused)
+	}
+	if note := "; also read " + claudeName() + " in " + r.tilde(second); !strings.HasSuffix(e.Note, note) {
+		t.Errorf("note = %q, want it to end with %q", e.Note, note)
+	}
+
+	// A listed entry in the second directory outside claude-<uid> is refused.
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = append(slices.Clone(listed[i].stale), filepath.Join(second, "other-old"))
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	if o.Status != Ran || o.Command != tmpCommand(3, "the temporary directory and in "+r.tilde(filepath.Join(second, claudeName()))) {
+		t.Errorf("outcome = %+v", o)
+	}
+	if got := refusedReasons(o.Entry)["other-old"]; got != "is not an entry that the rule selects" {
+		t.Errorf("refusal of other-old = %q", got)
+	}
+	checkKept(t, second, map[string]bool{
+		"other-old": true,
+		"old-file":  true,
+		claudeName() + "/-Users-me-app/" + sessionA:                     false,
+		claudeName() + "/-Users-me-app/" + sessionB + "/scratchpad/old": false,
+		claudeName() + "/-Users-me-app/" + sessionB + "/scratchpad/new": true,
+	})
+	checkKept(t, tmp, map[string]bool{"old-file": false})
+}
+
+func TestTmpDirReadsTheSameDirectoryOnce(t *testing.T) {
+	for name, link := range map[string]bool{"same path": false, "symlink to it": true} {
+		t.Run(name, func(t *testing.T) {
+			r, tmp, project, _ := claudeSetup(t)
+			mkfile(t, filepath.Join(project, sessionA, "scratchpad", "old"), "x")
+			r.ClaudeTmpDir, r.ClaudeTmpTarget = tmp, ""
+			if link {
+				r.ClaudeTmpDir = filepath.Join(r.Home, "tmp-link")
+				if err := os.Symlink(tmp, r.ClaudeTmpDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e := tmpEntryOf(t, r)
+			if want := []string{filepath.Join(project, sessionA)}; !slices.Equal(e.stale, want) {
+				t.Errorf("stale = %q, want %q", e.stale, want)
+			}
+			if strings.Contains(e.Note, "also read") || strings.Contains(e.Note, "did not read") {
+				t.Errorf("note = %q", e.Note)
+			}
+		})
+	}
+}
+
+func TestTmpDirSkipsASecondDirectoryThatResolvesElsewhere(t *testing.T) {
+	r, _, _ := tmpSetup(t)
+	expected := secondRoot(t, &r)
+	mkfile(t, filepath.Join(expected, claudeName(), "-p", sessionA, "file"), "x")
+	// The second directory is a symlink to a folder that is not the one
+	// that it must resolve to.
+	victim := filepath.Join(r.Home, "victim")
+	session := filepath.Join(victim, claudeName(), "-p", sessionB)
+	mkfile(t, filepath.Join(session, "scratchpad", "keep"), "keep")
+	if err := os.Remove(r.ClaudeTmpDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, r.ClaudeTmpDir); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	e := tmpEntryOf(t, r)
+	if len(e.stale) != 0 || len(e.RefusedFolders) != 0 {
+		t.Errorf("entry = %+v", e)
+	}
+	note := "; did not read " + r.tilde(r.ClaudeTmpDir) + ": it resolves to " + r.tilde(victim) + ", not " + r.tilde(expected)
+	if !strings.HasSuffix(e.Note, note) {
+		t.Errorf("note = %q, want it to end with %q", e.Note, note)
+	}
+
+	// A listed session there is refused when the rule applies.
+	e.stale = []string{session}
+	o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
+	if got := refusedReasons(o.Entry)[sessionB]; got != "is not an entry that the rule selects" || o.Command != tmpCommand(0, "") {
+		t.Errorf("refusal = %q, outcome = %+v", got, o)
+	}
+	checkKept(t, session, map[string]bool{"scratchpad/keep": true})
+	checkKept(t, expected, map[string]bool{claudeName() + "/-p/" + sessionA + "/file": true})
+}
+
+func TestClaudeTmp(t *testing.T) {
+	for _, tc := range []struct{ goos, env, dir, target string }{
+		{"darwin", "", "/tmp", "/private/tmp"},
+		{"linux", "", "/tmp", "/tmp"},
+		{"darwin", "/Users/me/ctmp", "/Users/me/ctmp", ""},
+		{"linux", "/run/user/1000/claude", "/run/user/1000/claude", ""},
+		{"windows", "", "", ""},
+		{"windows", `C:\tmp`, "", ""},
+	} {
+		dir, target := claudeTmp(tc.goos, tc.env)
+		if dir != tc.dir || target != tc.target {
+			t.Errorf("claudeTmp(%q, %q) = %q, %q, want %q, %q", tc.goos, tc.env, dir, target, tc.dir, tc.target)
+		}
+	}
+}
+
 func TestTmpDirKeepsEntriesInANestedRepository(t *testing.T) {
 	for _, at := range []string{"project", "session"} {
 		t.Run(at, func(t *testing.T) {
@@ -355,7 +499,7 @@ func TestTmpDirKeepsEntriesInANestedRepository(t *testing.T) {
 			// A listed scratchpad entry is refused when the rule applies.
 			e.stale = []string{filepath.Join(session, "scratchpad", "tracked.txt")}
 			o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
-			if o.Command != tmpCommand(0) {
+			if o.Command != tmpCommand(0, "") {
 				t.Errorf("outcome = %+v", o)
 			}
 			checkKept(t, session, map[string]bool{"scratchpad/tracked.txt": true})
@@ -423,6 +567,101 @@ func TestTmpDirRefusesAClaudeFolderThatItCannotList(t *testing.T) {
 	})
 }
 
+func TestTmpDirExcludesEntriesThatHoldTheOtherRoot(t *testing.T) {
+	r, tmp, _ := tmpSetup(t)
+	inner := filepath.Join(tmp, "ctmp")
+	session := filepath.Join(inner, claudeName(), "-p", sessionA)
+	mkfile(t, filepath.Join(session, "scratchpad", "old"), "x")
+	mkfile(t, filepath.Join(inner, "unrelated"), "x")
+	mkfile(t, filepath.Join(inner, claudeName(), "beside-projects"), "x")
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = inner, ""
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	if want := []string{session}; !slices.Equal(e.stale, want) {
+		t.Errorf("stale = %q, want %q", e.stale, want)
+	}
+	want := map[string]string{"ctmp": "is " + r.tilde(inner) + ", which the rule also reads"}
+	if got := refusedReasons(e); !maps.Equal(got, want) {
+		t.Errorf("refused = %q, want %q", got, want)
+	}
+	// A listed entry that holds the other root is refused when the rule applies.
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = append(slices.Clone(listed[i].stale), inner)
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	if got := refusedReasons(o.Entry); !maps.Equal(got, want) || o.Command != tmpCommand(1, r.tilde(filepath.Join(inner, claudeName()))) {
+		t.Errorf("refused = %q, outcome = %+v", got, o)
+	}
+	checkKept(t, inner, map[string]bool{"unrelated": true, claudeName() + "/beside-projects": true, claudeName() + "/-p/" + sessionA: false})
+}
+
+func TestTmpDirChecksTheTargetWhenTmpIsBothRoots(t *testing.T) {
+	r, tmp, project, _ := claudeSetup(t)
+	session := filepath.Join(project, sessionA)
+	mkfile(t, filepath.Join(session, "scratchpad", "old"), "x")
+	mkfile(t, filepath.Join(tmp, "old-file"), "x")
+	link := filepath.Join(r.Home, "tmp-link")
+	if err := os.Symlink(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+	// The temporary directory and Claude Code's directory are both the link,
+	// which does not resolve to the folder that it must.
+	expected := filepath.Join(r.Home, "private-tmp")
+	r.TmpDir, r.ClaudeTmpDir, r.ClaudeTmpTarget = link, link, expected
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	why := "it resolves to " + r.tilde(tmp) + ", not " + r.tilde(expected)
+	if note := "; did not read " + r.tilde(link) + ": " + why; !strings.HasSuffix(e.Note, note) {
+		t.Errorf("note = %q, want it to end with %q", e.Note, note)
+	}
+	// The rest of the temporary directory is read as before.
+	if want := []string{filepath.Join(tmp, "old-file")}; !slices.Equal(e.stale, want) {
+		t.Errorf("stale = %q, want %q", e.stale, want)
+	}
+	want := map[string]string{claudeName(): "is in " + r.tilde(link) + ", which " + why}
+	if got := refusedRels(t, e, tmp); !maps.Equal(got, want) {
+		t.Errorf("refused = %q, want %q", got, want)
+	}
+
+	// A listed session there is refused when the rule applies.
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = append(slices.Clone(listed[i].stale), session)
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
+	if got := refusedRels(t, o.Entry, tmp)[rel]; got != "is not an entry that the rule selects" || o.Command != tmpCommand(1, "") {
+		t.Errorf("refusal = %q, outcome = %+v", got, o)
+	}
+	checkKept(t, session, map[string]bool{"scratchpad/old": true})
+}
+
+func TestTmpDirMatchesEverySpellingOfTheSameRoot(t *testing.T) {
+	r, tmp, project, insp := claudeSetup(t)
+	mkfile(t, filepath.Join(project, sessionA, "scratchpad", "old"), "x")
+	link := filepath.Join(r.Home, "claude-tmp")
+	if err := os.Symlink(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = link, ""
+	// A process names the session through Claude Code's spelling
+	// of the temporary directory.
+	insp.use(procs.UseArgs, filepath.Join(link, claudeName(), "-Users-me-Code-app", sessionA, "scratchpad", "old"))
+	e := tmpEntryOf(t, r)
+	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
+	got := refusedRels(t, e, tmp)
+	if len(e.stale) != 0 || !strings.Contains(got[rel], "whose command line names") {
+		t.Errorf("stale = %q, refused = %q", e.stale, got)
+	}
+}
+
 func TestTmpDirApplyRefusesASessionThatIsAFile(t *testing.T) {
 	r, tmp, project, _ := claudeSetup(t)
 	mkfile(t, filepath.Join(project, sessionA), "not a folder")
@@ -472,7 +711,7 @@ func TestTmpDirApplyRefusesAParentMovedWhilePlongeMeasures(t *testing.T) {
 	if got := refusedRels(t, o.Entry, tmp); !moved || !maps.Equal(got, want) {
 		t.Errorf("moved = %v, refused = %q, want %q", moved, got, want)
 	}
-	if o.Command != tmpCommand(0) || o.Bytes != 0 {
+	if o.Command != tmpCommand(0, "") || o.Bytes != 0 {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, victim, map[string]bool{sessionA + "/scratchpad/keep": true})
@@ -492,6 +731,57 @@ func caseInsensitive(t *testing.T, dir string) bool {
 	return err == nil
 }
 
+func TestTmpDirComparesRootsByIdentity(t *testing.T) {
+	t.Run("refused second directory", func(t *testing.T) {
+		r, tmp, _ := tmpSetup(t)
+		inner := filepath.Join(tmp, "ctmp")
+		mkfile(t, filepath.Join(inner, "unrelated"), "x")
+		// Claude Code's directory is in the temporary directory,
+		// and fails its target check, so the rule does not read it.
+		r.ClaudeTmpDir, r.ClaudeTmpTarget = inner, filepath.Join(r.Home, "private-tmp")
+		ctx := context.Background()
+		e := tmpEntryOf(t, r)
+		want := map[string]string{"ctmp": "is " + r.tilde(inner) + ", which the rule reserves for Claude Code"}
+		if got := refusedReasons(e); len(e.stale) != 0 || !maps.Equal(got, want) {
+			t.Errorf("stale = %q, refused = %q, want %q", e.stale, got, want)
+		}
+		e.stale = []string{inner}
+		o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
+		if got := refusedReasons(o.Entry); !maps.Equal(got, want) {
+			t.Errorf("apply refused = %q, want %q", got, want)
+		}
+		checkKept(t, inner, map[string]bool{"unrelated": true})
+	})
+	t.Run("other case", func(t *testing.T) {
+		r, tmp, _ := tmpSetup(t)
+		if !caseInsensitive(t, tmp) {
+			t.Skip("the file system is case-sensitive")
+		}
+		inner := filepath.Join(tmp, "ctmp")
+		mkfile(t, filepath.Join(inner, claudeName(), "-p", sessionA, "scratchpad", "old"), "x")
+		mkfile(t, filepath.Join(inner, "unrelated"), "x")
+		// The second directory names the folder ctmp in another case,
+		// so its path is not a prefix of the entry's.
+		r.ClaudeTmpDir, r.ClaudeTmpTarget = filepath.Join(tmp, "CTMP"), ""
+		ctx := context.Background()
+		e := tmpEntryOf(t, r)
+		if got := refusedReasons(e)["ctmp"]; !strings.Contains(got, "which the rule also reads") {
+			t.Errorf("refused = %q", refusedReasons(e))
+		}
+		for _, p := range e.stale {
+			if p == inner {
+				t.Errorf("stale = %q", e.stale)
+			}
+		}
+		e.stale = []string{inner}
+		o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
+		if got := refusedReasons(o.Entry)["ctmp"]; !strings.Contains(got, "which the rule also reads") {
+			t.Errorf("apply refused = %q", refusedReasons(o.Entry))
+		}
+		checkKept(t, inner, map[string]bool{"unrelated": true})
+	})
+}
+
 func TestTmpDirLeavesClaudeFoldersInAnotherCase(t *testing.T) {
 	r, tmp, _ := tmpSetup(t)
 	upper := strings.ToUpper(claudeName())
@@ -503,7 +793,7 @@ func TestTmpDirLeavesClaudeFoldersInAnotherCase(t *testing.T) {
 	}
 	e.stale = []string{filepath.Join(tmp, upper), filepath.Join(tmp, upper, "-p", sessionA)}
 	o := tmpOutcome(t, r.Clean(ctx, []Entry{e}, Options{Apply: true}))
-	if o.Command != tmpCommand(0) || len(o.RefusedFolders) != 2 {
+	if o.Command != tmpCommand(0, "") || len(o.RefusedFolders) != 2 {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, tmp, map[string]bool{upper + "/-p/" + sessionA + "/scratchpad/old": true})
@@ -555,10 +845,36 @@ func TestTmpDirApplyRefusesARepositoryMadeWhilePlongeMeasures(t *testing.T) {
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
 	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
 	want := map[string]string{rel: "is in the Git repository at " + r.tilde(project)}
-	if got := refusedRels(t, o.Entry, tmp); !maps.Equal(got, want) || o.Command != tmpCommand(0) {
+	if got := refusedRels(t, o.Entry, tmp); !maps.Equal(got, want) || o.Command != tmpCommand(0, "") {
 		t.Errorf("refused = %q, want %q, outcome = %+v", got, want, o)
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/old": true})
+}
+
+func TestTmpDirNotesWhatItReadInTheSecondDirectory(t *testing.T) {
+	t.Run("no claude folder", func(t *testing.T) {
+		r, _, _ := tmpSetup(t)
+		second := secondRoot(t, &r)
+		e := tmpEntryOf(t, r)
+		if note := "; found no " + claudeName() + " in " + r.tilde(second); !strings.HasSuffix(e.Note, note) {
+			t.Errorf("note = %q, want it to end with %q", e.Note, note)
+		}
+	})
+	t.Run("unreadable claude folder", func(t *testing.T) {
+		r, _, _ := tmpSetup(t)
+		second := secondRoot(t, &r)
+		if err := os.Symlink(r.Home, filepath.Join(second, claudeName())); err != nil {
+			t.Fatal(err)
+		}
+		e := tmpEntryOf(t, r)
+		if strings.Contains(e.Note, "also read") || strings.Contains(e.Note, "found no") {
+			t.Errorf("note = %q", e.Note)
+		}
+		want := map[string]string{claudeName(): "its folder " + claudeName() + " is a symlink"}
+		if got := refusedReasons(e); !maps.Equal(got, want) {
+			t.Errorf("refused = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestTmpCheckRequiresAFolderOnTheStatThatGivesTheIdentity(t *testing.T) {
@@ -577,6 +893,187 @@ func TestTmpCheckRequiresAFolderOnTheStatThatGivesTheIdentity(t *testing.T) {
 	}
 	if reason := r.tmpCheck(d.root, "missing", "", pol, ids); !strings.HasPrefix(reason, "cannot check: ") || len(ids) != 0 {
 		t.Errorf("reason = %q, ids = %v", reason, ids)
+	}
+}
+
+func TestTmpDirKeepsTheSecondRootInAMainScratchpad(t *testing.T) {
+	r, tmp, project, insp := claudeSetup(t)
+	session := filepath.Join(project, sessionA)
+	scratchpad := filepath.Join(session, "scratchpad")
+	mkfile(t, filepath.Join(scratchpad, "unrelated"), "x")
+	mkfile(t, filepath.Join(session, "tasks", "out.log"), "x")
+	insp.use(procs.UseOpen, filepath.Join(session, "tasks", "out.log"))
+	// Claude Code's directory is the scratchpad of a session
+	// in the temporary directory.
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = scratchpad, ""
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	if len(e.stale) != 0 {
+		t.Errorf("stale = %q", e.stale)
+	}
+	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
+	got := refusedRels(t, e, tmp)
+	if want := "its folder " + rel + "/scratchpad is " + r.tilde(scratchpad) + ", which the rule also reads"; got[rel+"/scratchpad"] != want {
+		t.Errorf("refusal of the scratchpad = %q, want %q", got[rel+"/scratchpad"], want)
+	}
+
+	// A listed file in that scratchpad is refused when the rule applies.
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = append(slices.Clone(listed[i].stale), filepath.Join(scratchpad, "unrelated"))
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	if got := refusedRels(t, o.Entry, tmp)[rel+"/scratchpad/unrelated"]; !strings.Contains(got, "which the rule also reads") || o.Command != tmpCommand(0, "") {
+		t.Errorf("refusal = %q, outcome = %+v", got, o)
+	}
+	checkKept(t, scratchpad, map[string]bool{"unrelated": true})
+}
+
+func TestTmpDirApplyResolvesTheSecondRootAgainAfterSizing(t *testing.T) {
+	r, tmp, project, _ := claudeSetup(t)
+	session := filepath.Join(project, sessionA)
+	mkfile(t, filepath.Join(session, "scratchpad", "unrelated"), "x")
+	elsewhere := filepath.Join(r.Home, "claude-tmp")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(r.Home, "claude-tmp-link")
+	if err := os.Symlink(elsewhere, link); err != nil {
+		t.Fatal(err)
+	}
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = link, ""
+	ctx := context.Background()
+	listed := r.List(ctx, nil)
+	if e := tmpEntryOf(t, r); !slices.Equal(e.stale, []string{session}) {
+		t.Fatalf("stale = %q", e.stale)
+	}
+
+	// While plonge measures the session, Claude Code's directory
+	// becomes the session's scratchpad.
+	tmpDiskUsage = func(path string, keep ...string) int64 {
+		if path == session {
+			if err := os.Remove(link); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(session, "scratchpad"), link); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return scan.DiskUsage(path, keep...)
+	}
+	t.Cleanup(func() { tmpDiskUsage = scan.DiskUsage })
+
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
+	want := "Claude Code's directory " + r.tilde(link) + " changed while plonge checked it"
+	if got := refusedRels(t, o.Entry, tmp)[rel]; got != want {
+		t.Errorf("refusal = %q, want %q", got, want)
+	}
+	checkKept(t, session, map[string]bool{"scratchpad/unrelated": true})
+}
+
+func TestTmpDirGoesIntoNoClaudeFolderWhenTheSecondRootIsUncertain(t *testing.T) {
+	r, tmp, project, _ := claudeSetup(t)
+	session := filepath.Join(project, sessionA)
+	mkfile(t, filepath.Join(session, "scratchpad", "old"), "x")
+	mkfile(t, filepath.Join(tmp, "old-file"), "x")
+	// Claude Code's directory cannot be resolved.
+	missing := filepath.Join(r.Home, "missing")
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = missing, ""
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	if want := []string{filepath.Join(tmp, "old-file")}; !slices.Equal(e.stale, want) {
+		t.Errorf("stale = %q, want %q", e.stale, want)
+	}
+	got := refusedRels(t, e, tmp)[claudeName()]
+	if !strings.HasPrefix(got, "is not read, because plonge cannot check Claude Code's directory "+r.tilde(missing)+": cannot resolve it") {
+		t.Errorf("refusal = %q", got)
+	}
+	if !strings.Contains(e.Note, "did not read "+r.tilde(missing)+": cannot resolve it") {
+		t.Errorf("note = %q", e.Note)
+	}
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = append(slices.Clone(listed[i].stale), session)
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
+	if got := refusedRels(t, o.Entry, tmp)[rel]; got != "is not an entry that the rule selects" || o.Command != tmpCommand(1, "") {
+		t.Errorf("refusal = %q, outcome = %+v", got, o)
+	}
+	checkKept(t, session, map[string]bool{"scratchpad/old": true})
+}
+
+func TestTmpDirReusesTheMainResolutionForTheSamePath(t *testing.T) {
+	r, _, project, _ := claudeSetup(t)
+	mkfile(t, filepath.Join(project, sessionA, "scratchpad", "old"), "x")
+	// Both name the same path; plonge does not resolve it a second time.
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = r.TmpDir, ""
+	e := tmpEntryOf(t, r)
+	if want := []string{filepath.Join(project, sessionA)}; !slices.Equal(e.stale, want) {
+		t.Errorf("stale = %q, want %q", e.stale, want)
+	}
+	if strings.Contains(e.Note, "did not read") || len(e.RefusedFolders) != 0 {
+		t.Errorf("entry = %+v", e)
+	}
+}
+
+func TestTmpDirMatchesAnOpenFileByIdentity(t *testing.T) {
+	r, _, _ := tmpSetup(t)
+	if !caseInsensitive(t, r.Home) {
+		t.Skip("the file system is case-sensitive")
+	}
+	// Claude Code's directory is spelled in another case than on disk.
+	onDisk := filepath.Join(r.Home, "ctmp")
+	session := filepath.Join(onDisk, claudeName(), "-p", sessionA)
+	mkfile(t, filepath.Join(session, "tasks", "out.log"), "x")
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = filepath.Join(r.Home, "CTMP"), ""
+	insp := r.inspector.(*fakeProcs)
+	// A process holds a file open under the spelling on disk.
+	insp.use(procs.UseOpen, filepath.Join(session, "tasks", "out.log"))
+	ctx := context.Background()
+
+	listed := r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	if len(e.stale) != 0 {
+		t.Errorf("stale = %q", e.stale)
+	}
+	if len(e.RefusedFolders) != 1 || !strings.Contains(e.RefusedFolders[0].Reason, "in use by tool (PID 42), which has") {
+		t.Errorf("refused = %+v", e.RefusedFolders)
+	}
+
+	// A listed session is refused for the same reason when the rule applies.
+	alias := filepath.Join(r.ClaudeTmpDir, claudeName(), "-p", sessionA)
+	for i := range listed {
+		if listed[i].ID == "tmpdir" {
+			listed[i].stale = []string{alias}
+		}
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	i := slices.IndexFunc(o.RefusedFolders, func(f scan.Refusal) bool { return f.Path == alias })
+	if i < 0 || !strings.Contains(o.RefusedFolders[i].Reason, "in use by tool") || o.Command != tmpCommand(0, "") {
+		t.Errorf("outcome = %+v", o)
+	}
+	checkKept(t, session, map[string]bool{"tasks/out.log": true})
+}
+
+func TestTmpDirReadsTheSecondClaudeFolderByItsNameOnDisk(t *testing.T) {
+	r, _, _ := tmpSetup(t)
+	second := secondRoot(t, &r)
+	upper := strings.ToUpper(claudeName())
+	mkfile(t, filepath.Join(second, upper, "-p", sessionA, "scratchpad", "old"), "x")
+	e := tmpEntryOf(t, r)
+	if len(e.stale) != 0 || len(e.RefusedFolders) != 0 {
+		t.Errorf("entry = %+v", e)
+	}
+	if note := "; found no " + claudeName() + " in " + r.tilde(second); !strings.HasSuffix(e.Note, note) {
+		t.Errorf("note = %q, want it to end with %q", e.Note, note)
 	}
 }
 
@@ -608,43 +1105,6 @@ func TestTmpDirGitCheckFailsClosed(t *testing.T) {
 		t.Errorf("apply refusal = %q, want %q", got, want)
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/old": true})
-}
-
-func TestTmpDirMatchesAnOpenFileByIdentity(t *testing.T) {
-	r, tmp, project, insp := claudeSetup(t)
-	if !caseInsensitive(t, r.Home) {
-		t.Skip("the file system is case-sensitive")
-	}
-	session := filepath.Join(project, sessionA)
-	mkfile(t, filepath.Join(session, "tasks", "out.log"), "x")
-	// $TMPDIR spells the temporary directory in another case than on disk,
-	// and a process holds a file open under the spelling on disk.
-	r.TmpDir = filepath.Join(filepath.Dir(tmp), strings.ToLower(filepath.Base(tmp)))
-	insp.use(procs.UseOpen, filepath.Join(session, "tasks", "out.log"))
-	ctx := context.Background()
-
-	listed := r.List(ctx, nil)
-	e := tmpEntryOf(t, r)
-	if len(e.stale) != 0 {
-		t.Errorf("stale = %q", e.stale)
-	}
-	if len(e.RefusedFolders) != 1 || !strings.Contains(e.RefusedFolders[0].Reason, "in use by tool (PID 42), which has") {
-		t.Errorf("refused = %+v", e.RefusedFolders)
-	}
-
-	// A listed session is refused for the same reason when the rule applies.
-	alias := filepath.Join(r.TmpDir, claudeName(), "-Users-me-Code-app", sessionA)
-	for i := range listed {
-		if listed[i].ID == "tmpdir" {
-			listed[i].stale = []string{alias}
-		}
-	}
-	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	i := slices.IndexFunc(o.RefusedFolders, func(f scan.Refusal) bool { return f.Path == alias })
-	if i < 0 || !strings.Contains(o.RefusedFolders[i].Reason, "in use by tool") || o.Command != tmpCommand(0) {
-		t.Errorf("outcome = %+v", o)
-	}
-	checkKept(t, session, map[string]bool{"tasks/out.log": true})
 }
 
 func TestTmpDirTriesEverySpellingOfTheRoot(t *testing.T) {
@@ -682,7 +1142,7 @@ func TestTmpDirTriesEverySpellingOfTheRoot(t *testing.T) {
 	}
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
 	i := slices.IndexFunc(o.RefusedFolders, func(f scan.Refusal) bool { return f.Path == session })
-	if i < 0 || !strings.Contains(o.RefusedFolders[i].Reason, "in use by tool") || o.Command != tmpCommand(0) {
+	if i < 0 || !strings.Contains(o.RefusedFolders[i].Reason, "in use by tool") || o.Command != tmpCommand(0, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/x": true})
@@ -719,7 +1179,7 @@ func TestTmpDirCountsAnUnreadableSpellingAsInUse(t *testing.T) {
 		}
 	}
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if got := refusedRels(t, o.Entry, tmp)[rel]; !strings.Contains(got, "in use by tool") || o.Command != tmpCommand(0) {
+	if got := refusedRels(t, o.Entry, tmp)[rel]; !strings.Contains(got, "in use by tool") || o.Command != tmpCommand(0, "") {
 		t.Errorf("refusal = %q, outcome = %+v", got, o)
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/x": true})
@@ -762,7 +1222,7 @@ func TestTmpDirMatchesRootSpellingsOfAnotherLength(t *testing.T) {
 				}
 			}
 			o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-			if got := refusedRels(t, o.Entry, root)[rel]; !strings.Contains(got, "in use by tool") || o.Command != tmpCommand(0) {
+			if got := refusedRels(t, o.Entry, root)[rel]; !strings.Contains(got, "in use by tool") || o.Command != tmpCommand(0, "") {
 				t.Errorf("refusal = %q, outcome = %+v", got, o)
 			}
 			checkKept(t, session, map[string]bool{"tasks/out.log": true})
@@ -795,7 +1255,7 @@ func TestTmpDirApplyRefusesAClaudeFolderRenamedInCase(t *testing.T) {
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
 	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
 	want := "its folder " + claudeName() + " no longer has that exact name on disk"
-	if got := refusedRels(t, o.Entry, tmp)[rel]; got != want || o.Command != tmpCommand(0) {
+	if got := refusedRels(t, o.Entry, tmp)[rel]; got != want || o.Command != tmpCommand(0, "") {
 		t.Errorf("refusal = %q, want %q, outcome = %+v", got, want, o)
 	}
 	checkKept(t, filepath.Join(tmp, upper, "-Users-me-Code-app", sessionA), map[string]bool{"scratchpad/old": true})
@@ -823,8 +1283,46 @@ func TestTmpDirApplyRefusesAChangedNameOnDisk(t *testing.T) {
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
 	rel := claudeName() + "/-Users-me-Code-app/" + sessionA
 	want := "its folder " + claudeName() + " no longer has that exact name on disk"
-	if got := refusedRels(t, o.Entry, tmp)[rel]; got != want || o.Command != tmpCommand(0) {
+	if got := refusedRels(t, o.Entry, tmp)[rel]; got != want || o.Command != tmpCommand(0, "") {
 		t.Errorf("refusal = %q, want %q, outcome = %+v", got, want, o)
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/old": true})
+}
+
+func TestTmpDirNamesTheRightLocationWhenTmpDirIsInsideTheSecondRoot(t *testing.T) {
+	r, _, _ := tmpSetup(t)
+	// Claude Code's directory holds $TMPDIR, as /tmp holds /tmp/user/<uid>
+	// when libpam-tmpdir sets TMPDIR.
+	second := filepath.Join(r.Home, "s-tmp")
+	main := filepath.Join(second, "user", "T")
+	if err := os.MkdirAll(main, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mkfile(t, filepath.Join(main, "old-file"), "x")
+	r.TmpDir, r.ClaudeTmpDir, r.ClaudeTmpTarget = main, second, ""
+	ctx := context.Background()
+	inSecond := "the temporary directory and in " + r.tilde(filepath.Join(second, claudeName()))
+
+	// Only an entry of $TMPDIR is selected.
+	listed := r.List(ctx, nil)
+	if e := tmpEntryOf(t, r); !slices.Equal(e.stale, []string{filepath.Join(main, "old-file")}) || e.Command != tmpCommand(1, "") {
+		t.Errorf("stale = %q, command = %q", e.stale, e.Command)
+	}
+	if o := tmpOutcome(t, r.Clean(ctx, listed, Options{})); o.Command != tmpCommand(1, "") {
+		t.Errorf("dry-run command = %q", o.Command)
+	}
+
+	// A stale session in Claude Code's directory is selected as well.
+	session := filepath.Join(second, claudeName(), "-p", sessionA)
+	mkfile(t, filepath.Join(session, "scratchpad", "old"), "x")
+	listed = r.List(ctx, nil)
+	e := tmpEntryOf(t, r)
+	if want := []string{filepath.Join(main, "old-file"), session}; !slices.Equal(e.stale, want) || e.Command != tmpCommand(2, inSecond) {
+		t.Errorf("stale = %q, command = %q", e.stale, e.Command)
+	}
+	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+	if o.Status != Ran || o.Command != tmpCommand(2, inSecond) {
+		t.Errorf("outcome = %+v", o)
+	}
+	checkKept(t, second, map[string]bool{"user/T/old-file": false, claudeName() + "/-p/" + sessionA: false})
 }

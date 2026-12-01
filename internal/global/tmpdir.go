@@ -71,14 +71,48 @@ func tmpManaged(name string) bool {
 // when the rules give no tmpdir_age_hours.
 const DefaultTmpAge = 24 * time.Hour
 
-// tmpCommand is the Command of the tmpdir rule when it deletes n entries.
-func tmpCommand(n int) string {
-	return fmt.Sprintf("delete %d stale entries in the temporary directory (built in)", n)
+// tmpCommand is the Command of the tmpdir rule when it deletes n entries
+// in where, as tmpWhere names it, or in the temporary directory
+// when where is "".
+func tmpCommand(n int, where string) string {
+	if where == "" {
+		where = "the temporary directory"
+	}
+	return fmt.Sprintf("delete %d stale entries in %s (built in)", n, where)
 }
 
 // tmpDiskUsage measures an entry before and after its deletion.
 // A test replaces it to change the entry's folders while plonge measures.
 var tmpDiskUsage = scan.DiskUsage
+
+// tmpWhere names, for tmpCommand, the locations of the entries in stale:
+// "" when none is in the second root in roots,
+// and otherwise its claude-<uid> folder,
+// after the temporary directory when an entry is there too.
+// It finds each entry's root with tmpRootOf, as the deletion does,
+// because one root can be inside the other, as when $TMPDIR is
+// /tmp/user/<uid> and Claude Code's directory is /tmp.
+func (r Runner) tmpWhere(roots []*tmpRoot, stale []string) string {
+	if len(roots) < 2 {
+		return ""
+	}
+	inMain, inSecond := false, false
+	for _, p := range stale {
+		if root, _ := tmpRootOf(roots, p); root == roots[1] {
+			inSecond = true
+		} else {
+			inMain = true
+		}
+	}
+	if !inSecond {
+		return ""
+	}
+	name := r.tilde(filepath.Join(roots[1].path, claudeName()))
+	if inMain {
+		return "the temporary directory and in " + name
+	}
+	return name
+}
 
 // tmpEntry returns the rule for stale entries in the temporary directory,
 // or false when it does not apply on this machine.
@@ -94,12 +128,29 @@ func (r Runner) tmpEntry(ctx context.Context) (Entry, bool) {
 	}
 	defer main.Close()
 	e.Path = main.path
+	// Find both roots before selecting entries,
+	// so that no entry of one holds the other.
+	roots, note := r.tmpRoots(ctx, main)
+	if len(roots) > 1 {
+		defer roots[1].Close()
+	}
 	cutoff := r.clock().Add(-r.TmpAge)
 	var refused []tmpRefusal
 	candidates, recent, managed, err := r.tmpCandidates(main, cutoff, &refused)
 	if err != nil {
 		e.Skipped = "cannot read the temporary directory: " + err.Error()
 		return e, true
+	}
+	all := [][]tmpCandidate{candidates}
+	var notes []string
+	if len(roots) > 1 {
+		sessions, n, read := r.claudeCandidates(roots[1], cutoff, &refused)
+		recent += n
+		all = append(all, sessions)
+		note = read
+	}
+	if note != "" {
+		notes = append(notes, note)
 	}
 	for _, f := range refused {
 		e.refuseFolder(f.path, f.reason)
@@ -109,9 +160,9 @@ func (r Runner) tmpEntry(ctx context.Context) (Entry, bool) {
 		e.Skipped = "cannot list processes: " + err.Error()
 		return e, true
 	}
-	// selectStale checks each entry in cs that is not recent,
+	// selectStale checks each entry in cs, in root, that is not recent,
 	// adds the ones that pass to the entry, and returns the others.
-	selectStale := func(cs []tmpCandidate) (failed []tmpCandidate) {
+	selectStale := func(root *tmpRoot, cs []tmpCandidate) (failed []tmpCandidate) {
 		var checked []tmpCandidate
 		for _, c := range cs {
 			if c.recent {
@@ -119,18 +170,22 @@ func (r Runner) tmpEntry(ctx context.Context) (Entry, bool) {
 				continue
 			}
 			ids := map[string]fileID{}
-			chain, reason, gone := r.tmpCheckEntry(main, c.rel, cutoff, ids)
+			chain, reason, gone := r.tmpCheckEntry(root, c.rel, cutoff, ids)
 			if gone {
 				continue
 			}
 			if chain != nil {
 				chain.Close()
 			}
-			// Compare the checked entry, not its path, with what
-			// processes use, so that an alias such as a case change
-			// on a case-insensitive file system cannot pass.
+			// Compare the checked entry, not its path, with the other
+			// locations and with what processes use, so that an alias
+			// such as a case change on a case-insensitive file system
+			// cannot pass.
 			if reason == "" {
-				reason = r.inUse(snap, main, c.rel, c.path, ids[""])
+				reason = r.reservedRefusal(root, ids[""])
+			}
+			if reason == "" {
+				reason = r.inUse(snap, root, c.rel, c.path, ids[""])
 			}
 			if reason != "" {
 				e.refuseFolder(c.path, reason)
@@ -156,24 +211,26 @@ func (r Runner) tmpEntry(ctx context.Context) (Entry, bool) {
 		}
 		return failed
 	}
-	// A session folder that does not pass gives way to the stale entries
-	// in its scratchpad.
-	var scratch []tmpCandidate
-	for _, c := range selectStale(candidates) {
-		if !c.session {
-			continue
+	for i, root := range roots {
+		// A session folder that does not pass gives way to the stale entries
+		// in its scratchpad.
+		var scratch []tmpCandidate
+		for _, c := range selectStale(root, all[i]) {
+			if !c.session {
+				continue
+			}
+			found, n, err := r.scratchEntries(root, c.rel, cutoff)
+			if err != nil {
+				e.refuseFolder(filepath.Join(c.path, claudeScratchpad), err.Error())
+			}
+			scratch = append(scratch, found...)
+			recent += n
 		}
-		found, n, err := r.scratchEntries(main, c.rel, cutoff)
-		if err != nil {
-			e.refuseFolder(filepath.Join(c.path, claudeScratchpad), err.Error())
-		}
-		scratch = append(scratch, found...)
-		recent += n
+		selectStale(root, scratch)
 	}
-	selectStale(scratch)
-	e.Command = tmpCommand(len(e.stale))
-	e.Note = fmt.Sprintf("kept without checks: %d changed in the last %s, %d managed by the system",
-		recent, ageText(r.TmpAge), managed)
+	e.Command = tmpCommand(len(e.stale), r.tmpWhere(roots, e.stale))
+	e.Note = strings.Join(append([]string{fmt.Sprintf("kept without checks: %d changed in the last %s, %d managed by the system",
+		recent, ageText(r.TmpAge), managed)}, notes...), "; ")
 	return e, true
 }
 
@@ -193,6 +250,10 @@ func (r Runner) tmpCandidates(main *tmpRoot, cutoff time.Time, refused *[]tmpRef
 		path := filepath.Join(main.path, name)
 		if tmpManaged(name) {
 			managed++
+			continue
+		}
+		if name == claudeName() && main.noClaude != "" {
+			*refused = append(*refused, tmpRefusal{path, main.noClaude})
 			continue
 		}
 		if name == claudeName() {
@@ -298,11 +359,20 @@ func (r Runner) processes() procs.Inspector {
 
 // tmpPathRefusal returns why plonge must not delete the checked entry
 // at path, whose identity is want, in root through the folders in chain:
+// Claude Code's directory is no longer the one that the rule found
+// when it opened main, the entry is or holds another location
+// that the rule keeps apart from root,
 // a folder in chain is in a Git repository or is a Git directory,
 // path no longer names the entry, or rel, the entry's slash-separated
 // path in root, no longer names it by exact names on disk.
 // It returns "" when plonge may.
-func (r Runner) tmpPathRefusal(root *tmpRoot, chain *tmpChain, rel, path string, want fileID) string {
+func (r Runner) tmpPathRefusal(main, root *tmpRoot, chain *tmpChain, rel, path string, want fileID) string {
+	if reason := r.claudeMoved(main); reason != "" {
+		return reason
+	}
+	if reason := r.reservedRefusal(root, want); reason != "" {
+		return reason
+	}
 	if reason := chain.gitRefusal(r); reason != "" {
 		return reason
 	}
@@ -429,7 +499,7 @@ func (r Runner) applyTmp(ctx context.Context, o *Outcome) {
 	o.RefusedFolders = slices.Clone(o.RefusedFolders)
 	listed := o.stale
 	o.stale, o.Bytes = []string{}, 0
-	o.Command = tmpCommand(0)
+	o.Command = tmpCommand(0, "")
 	main, reason := r.tmpState(ctx)
 	if reason == "" {
 		defer main.Close()
@@ -440,6 +510,10 @@ func (r Runner) applyTmp(ctx context.Context, o *Outcome) {
 	if reason != "" {
 		o.Status, o.Reason = Skipped, reason
 		return
+	}
+	roots, _ := r.tmpRoots(ctx, main)
+	if len(roots) > 1 {
+		defer roots[1].Close()
 	}
 	cutoff := r.clock().Add(-r.TmpAge)
 	insp := &recordedInspector{Inspector: r.processes()}
@@ -456,13 +530,13 @@ func (r Runner) applyTmp(ctx context.Context, o *Outcome) {
 	}
 	var failures []string
 	for _, path := range listed {
-		rel, ok := main.relOf(path)
-		if !ok {
+		root, rel := tmpRootOf(roots, path)
+		if root == nil {
 			o.refuseFolder(path, "is not an entry that the rule selects")
 			continue
 		}
 		ids := map[string]fileID{}
-		chain, reason, gone := r.tmpCheckEntry(main, rel, cutoff, ids)
+		chain, reason, gone := r.tmpCheckEntry(root, rel, cutoff, ids)
 		if gone {
 			continue
 		}
@@ -478,18 +552,18 @@ func (r Runner) applyTmp(ctx context.Context, o *Outcome) {
 				chain.Close()
 				break
 			}
-			reason = r.inUse(s, main, rel, path, ids[""])
+			reason = r.inUse(s, root, rel, path, ids[""])
 		}
 		// The Git, process, and size checks read the entry by its path,
 		// so make sure, before and after the size check, that the path
 		// still names the checked entry, through the folders that hold it.
 		if reason == "" {
-			reason = r.tmpPathRefusal(main, chain, rel, path, ids[""])
+			reason = r.tmpPathRefusal(main, root, chain, rel, path, ids[""])
 		}
 		var before int64
 		if reason == "" {
 			before = tmpDiskUsage(path)
-			reason = r.tmpPathRefusal(main, chain, rel, path, ids[""])
+			reason = r.tmpPathRefusal(main, root, chain, rel, path, ids[""])
 		}
 		if reason != "" {
 			if chain != nil {
@@ -506,7 +580,7 @@ func (r Runner) applyTmp(ctx context.Context, o *Outcome) {
 		chain.Close()
 		o.FreedBytes += max(0, before-tmpDiskUsage(path))
 	}
-	o.Command = tmpCommand(len(o.stale))
+	o.Command = tmpCommand(len(o.stale), r.tmpWhere(roots, o.stale))
 	if insp.err != nil && len(o.stale) == 0 {
 		o.Status, o.Reason = Skipped, "cannot list processes: "+insp.err.Error()
 		return

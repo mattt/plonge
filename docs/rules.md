@@ -1333,10 +1333,6 @@ The rule has these limits:
   A Claude Code session that waits for more than the period
   without holding a file open in its session folder
   can lose that folder.
-- The rule looks for `claude-<uid>` only in the temporary directory.
-  When Claude Code keeps that folder somewhere else, such as `/tmp` on macOS,
-  where `$TMPDIR` is a folder under `/var/folders`,
-  the rule does not see it.
 - On macOS, the `com.apple.bsd.dirhelper` launchd job runs every day
   with `CLEAN_FILES_OLDER_THAN_DAYS` set to 3,
   as `/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist` shows.
@@ -1350,18 +1346,76 @@ The rule has these limits:
 #### Claude Code session folders
 
 Claude Code keeps a folder for each session
-at `claude-<uid>/<project>/<session-uuid>` in the temporary directory,
+at `claude-<uid>/<project>/<session-uuid>`,
 with a `scratchpad` folder and other files in it,
 and does not remove these folders.
-The rule reads `claude-<uid>` in the temporary directory.
+Claude Code puts `claude-<uid>` in the directory that `$CLAUDE_CODE_TMPDIR` names,
+or in `/tmp` when that variable is not set, whatever `$TMPDIR` names.
+On macOS, `$TMPDIR` is a folder under `/var/folders`,
+so `claude-<uid>` is not in the temporary directory.
 
-The process check treats an entry as in use when a process uses
+The rule reads `claude-<uid>` in the temporary directory
+and in Claude Code's directory.
+In Claude Code's directory, the rule reads only `claude-<uid>`
+and leaves every other entry alone.
+The rule resolves symlinks in the path of Claude Code's directory
+and does not read it a second time when it is the temporary directory,
+by device and inode, or when `$CLAUDE_CODE_TMPDIR` and `$TMPDIR`
+name the same path.
+When the rule cannot tell which directory Claude Code's directory is,
+for example because the path does not exist or is not absolute,
+it goes into no `claude-<uid>` folder, reports `claude-<uid>`
+in the temporary directory as refused, and says why in its note.
+When `$CLAUDE_CODE_TMPDIR` is not set,
+`/tmp` must resolve to `/private/tmp` on macOS and to `/tmp` on Linux;
+otherwise the rule does not read it.
+Claude Code's directory must also pass the checks that the rule makes
+on the temporary directory.
+The rule finds both directories before it selects any entry.
+It refuses an entry of either directory that is the other directory
+or holds it, such as a folder in the temporary directory
+that holds Claude Code's directory,
+because deleting it would delete files that the rule does not select there.
+It compares the entry with the other directory and each folder above it
+by device and inode, not by name,
+so a name in another case on a case-insensitive file system cannot pass,
+and it does so for Claude Code's directory even when it does not read it.
+The refusal says that the rule also reads that directory,
+or that it reserves the directory for Claude Code when it does not read it.
+The rule also stops at the other directory when it goes into folders,
+so it never lists or deletes an entry in the other directory
+from the directory that holds it,
+such as a file in a scratchpad that is Claude Code's directory.
+With `--apply`, it resolves Claude Code's directory again
+before and after it measures each entry,
+and refuses the entry when that directory changed.
+
+The rule's action names the locations of the entries that it selects:
+the temporary directory, Claude Code's `claude-<uid>` folder, or both.
+Its note says that the rule also read `claude-<uid>` in that directory,
+or found none there, or why it did not read the directory;
+when the rule cannot read `claude-<uid>`, the report lists it as refused.
+In the output of `plonge clean --global`, the action is in the Action column,
+and the note follows the table:
+
+```console
+ID      Size     Kind   Action                                                                                       Status
+tmpdir  1.2 GiB  prune  delete 4 stale entries in the temporary directory and in /private/tmp/claude-501 (built in)  would run
+tmpdir: kept without checks: 3 changed in the last 24 hours, 12 managed by the system; also read claude-501 in /private/tmp
+```
+
+When Claude Code's directory is the temporary directory,
+the rule reads it once,
+and its process check matches the paths that either `$TMPDIR`
+or Claude Code's directory names.
+The process check also treats an entry as in use when a process uses
 a path that names it in another case, when that path below the directory,
 at the entry's depth, has the entry's device and inode,
 because a case-insensitive file system finds one folder under several spellings.
-It tries each spelling of the temporary directory that the path is below,
-both the resolved path and the path that `$TMPDIR` names,
-because one can be inside the other,
+It tries each spelling of the directory that the path is below,
+its resolved path and the paths that `$TMPDIR`
+or `$CLAUDE_CODE_TMPDIR` names,
+because one can be inside another,
 and compares them by whole path components,
 because two spellings that match without case can differ in length,
 as `s` and the long s (`ſ`) do.
@@ -1370,8 +1424,19 @@ whose names match the entry's without case, for any reason,
 it treats the entry as in use.
 The rule goes into `claude-<uid>` only by its name on disk,
 so the paths that it checks spell that folder as the file system does.
+When `$CLAUDE_CODE_TMPDIR` is not set,
+the rule checks that `/tmp` resolves to `/private/tmp` or `/tmp`
+even when `$TMPDIR` also names `/tmp`.
+When that check fails and `$TMPDIR` names the same directory,
+the rule reads the temporary directory as before,
+but does not go into `claude-<uid>` there and reports it as refused.
 
-The rule goes into the `claude-<uid>` folder whose `<uid>` is your user ID,
+On Linux, `/tmp` is usually the temporary directory,
+so the rule reads it once.
+When `$TMPDIR` names another directory,
+the rule reads `claude-<uid>` in `/tmp` as on macOS.
+
+In each directory, the rule goes into the `claude-<uid>` folder whose `<uid>` is your user ID,
 when that folder is a folder that belongs to you on the same file system,
 and is not a symlink, a mount point, or protected by macOS.
 Otherwise, or when the rule cannot read `claude-<uid>`,
@@ -1417,8 +1482,9 @@ that are not session folders,
 and a session that changed recently, or that a process uses,
 can lose the stale entries in its scratchpad.
 
-With `--apply`, Plonge refuses a selected entry in `claude-<uid>`
-that is not a session folder or a scratchpad entry.
+With `--apply`, Plonge opens and checks Claude Code's directory again,
+and refuses a selected entry there that is not a session folder
+or a scratchpad entry in `claude-<uid>`.
 It opens each folder on the way to a session folder again,
 through the folder before it, and refuses the entry
 when one of those folders became a symlink or fails another of these checks.
