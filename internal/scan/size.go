@@ -2,6 +2,8 @@ package scan
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -304,13 +306,20 @@ func gitReason(dir, path string, d fs.DirEntry, layout *packageLayout, repos *[]
 			return ""
 		}
 		parent := filepath.Dir(path)
+		// The walk saw HEAD, so only the entries beside it decide.
+		shares, full, err := gitDirLayout(func(name string) (fs.FileInfo, error) {
+			return gitLstat(filepath.Join(parent, name))
+		})
+		if err != nil {
+			return "cannot check for Git repositories: " + err.Error()
+		}
 		// A Git directory that shares another one's objects and refs,
 		// such as a linked worktree's, may have neither of its own.
 		// SwiftPM makes no such directory, so the walk never lets one through.
-		if sharesGitDir(parent) {
+		if shares {
 			return repoReason(dir, parent, "a Git directory")
 		}
-		if isDir(filepath.Join(parent, "objects")) && isDir(filepath.Join(parent, "refs")) {
+		if full {
 			// The walk reaches a checkout's .git directory only after
 			// it has let the checkout through.
 			if filepath.Base(parent) == ".git" && layout.isCheckout(filepath.Dir(parent)) {
@@ -331,14 +340,63 @@ func gitReason(dir, path string, d fs.DirEntry, layout *packageLayout, repos *[]
 	return ""
 }
 
-// sharesGitDir reports whether gitDir, a directory that holds HEAD,
-// has a commondir or gitdir entry of any type.
+// gitLstat reads the entries beside a HEAD for gitDirLayout.
+// A test replaces it to make a lookup fail.
+var gitLstat = os.Lstat
+
+// gitDirLayout reports whether a directory that holds a HEAD
+// that is not a directory, whose other entries lstat reads by name,
+// is a Git directory: one with a commondir or gitdir entry of any type
+// (shares), or with objects and refs directories (full).
+// It returns an error when lstat fails for a reason other than
+// a missing entry, because the entry could make it a Git directory.
 // Git's repository layout documentation (gitrepository-layout, Git 2.56.0)
 // says that commondir names the repository that holds the objects and refs
-// that gitDir lacks, and that gitdir in a linked worktree's Git directory
-// names the worktree's .git file.
+// that a Git directory lacks, and that gitdir in a linked worktree's
+// Git directory names the worktree's .git file.
+func gitDirLayout(lstat func(name string) (fs.FileInfo, error)) (shares, full bool, err error) {
+	found := map[string]fs.FileInfo{}
+	for _, name := range []string{"commondir", "gitdir", "objects", "refs"} {
+		info, err := lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, false, fmt.Errorf("cannot check %s: %w", name, err)
+		}
+		found[name] = info
+	}
+	shares = found["commondir"] != nil || found["gitdir"] != nil
+	full = found["objects"] != nil && found["objects"].IsDir() && found["refs"] != nil && found["refs"].IsDir()
+	return shares, full, nil
+}
+
+// sharesGitDir reports whether gitDir has a commondir or gitdir entry
+// of any type, as gitDirLayout describes.
 func sharesGitDir(gitDir string) bool {
 	return exists(filepath.Join(gitDir, "commondir")) || exists(filepath.Join(gitDir, "gitdir"))
+}
+
+// IsGitDir reports whether a directory, whose entries lstat reads by name,
+// is a Git directory, by the layout that the walk for Git repositories
+// refuses, such as a bare repository: a HEAD that is not a directory,
+// as gitDirLayout describes.
+// lstat can read through an open directory, such as os.Root.Lstat.
+// It returns an error when lstat fails for a reason other than
+// a missing entry.
+func IsGitDir(lstat func(name string) (fs.FileInfo, error)) (bool, error) {
+	head, err := lstat("HEAD")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot check HEAD: %w", err)
+	}
+	if head.IsDir() {
+		return false, nil
+	}
+	shares, full, err := gitDirLayout(lstat)
+	return shares || full, err
 }
 
 func repoReason(dir, repo, what string) string {

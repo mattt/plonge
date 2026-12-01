@@ -222,6 +222,9 @@ Git directory in `.git/worktrees/<name>` does.
 Git's repository layout documentation (`gitrepository-layout`) describes
 these files: such a directory can share its objects and refs
 with another repository and have none of its own.
+Plonge also refuses the cache when it cannot read one of these names
+beside a `HEAD`, for a reason other than a missing entry,
+because that entry could make the folder a Git directory.
 It also refuses a cache with a directory it cannot read,
 because that directory could hide a repository.
 It checks while measuring the cache and again before deletion,
@@ -872,8 +875,10 @@ or is in a Git repository.
 It also skips the rule when it cannot list the processes,
 for the [same reasons as for project caches](#caches-that-a-running-process-uses).
 
-The rule looks only at the entries directly in the directory,
-both files and folders.
+The rule looks at the entries directly in the directory,
+both files and folders,
+and at the session folders that Claude Code keeps,
+as [Claude Code session folders](#claude-code-session-folders) describes.
 An entry is stale when it and everything in it
 last changed at least 24 hours ago.
 To change that period, set `tmpdir_age_hours` in your rules file:
@@ -918,8 +923,13 @@ on macOS 27, each entry in the temporary directory with that attribute
 also had the flag.
 The report counts these entries with the names above.
 
-The report counts the entries that it leaves alone
-and the entries that changed within the period.
+The rule's note counts two kinds of entries that it keeps without checks:
+the recent entries, which changed within the period,
+and the system-managed entries, which have the names above or,
+on macOS, the `SF_NOUNLINK` flag.
+It does not count other users' `claude-<n>` folders,
+which it also leaves alone, as
+[Claude Code session folders](#claude-code-session-folders) describes.
 Plonge refuses a stale entry and lists it with the reason when it:
 
 - is a symlink;
@@ -996,6 +1006,13 @@ The rule has these limits:
   and learns the random name before the removal,
   can put another file under that name.
 - The rule does not ask Paseo or any other agent tool which paths it uses.
+  A Claude Code session that waits for more than the period
+  without holding a file open in its session folder
+  can lose that folder.
+- The rule looks for `claude-<uid>` only in the temporary directory.
+  When Claude Code keeps that folder somewhere else, such as `/tmp` on macOS,
+  where `$TMPDIR` is a folder under `/var/folders`,
+  the rule does not see it.
 - On macOS, the `com.apple.bsd.dirhelper` launchd job runs every day
   with `CLEAN_FILES_OLDER_THAN_DAYS` set to 3,
   as `/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist` shows.
@@ -1005,3 +1022,90 @@ The rule has these limits:
   which is why the default is 24 hours.
 - On many Linux distributions, `systemd-tmpfiles` already deletes files in `/tmp`
   that have not been used for 10 days.
+
+#### Claude Code session folders
+
+Claude Code keeps a folder for each session
+at `claude-<uid>/<project>/<session-uuid>` in the temporary directory,
+with a `scratchpad` folder and other files in it,
+and does not remove these folders.
+The rule reads `claude-<uid>` in the temporary directory.
+
+The process check treats an entry as in use when a process uses
+a path that names it in another case, when that path below the directory,
+at the entry's depth, has the entry's device and inode,
+because a case-insensitive file system finds one folder under several spellings.
+It tries each spelling of the temporary directory that the path is below,
+both the resolved path and the path that `$TMPDIR` names,
+because one can be inside the other,
+and compares them by whole path components,
+because two spellings that match without case can differ in length,
+as `s` and the long s (`ſ`) do.
+When it cannot read the device and inode of such a folder
+whose names match the entry's without case, for any reason,
+it treats the entry as in use.
+The rule goes into `claude-<uid>` only by its name on disk,
+so the paths that it checks spell that folder as the file system does.
+
+The rule goes into the `claude-<uid>` folder whose `<uid>` is your user ID,
+when that folder is a folder that belongs to you on the same file system,
+and is not a symlink, a mount point, or protected by macOS.
+Otherwise, or when the rule cannot read `claude-<uid>`,
+it keeps the folder and reports it as refused with the reason.
+The rule never selects a whole `claude-<n>` folder, where `<n>` is a number,
+in any case, such as `CLAUDE-501`, even one that belongs to you,
+and leaves alone the `claude-<n>` folders of other user IDs,
+without counting them in the rule's note.
+
+In that folder, the rule selects a `<session-uuid>` folder
+in each `<project>` folder.
+`<session-uuid>` must be a folder whose name is a UUID in lowercase,
+and each folder on the way must pass the same checks as `claude-<uid>`.
+The rule reports a project folder or a scratchpad that it cannot read
+as refused, with the reason.
+The rule also refuses an entry when a folder on the way,
+from `claude-<uid>` to the scratchpad,
+holds a `.git` entry of any type or is a Git directory,
+such as a bare repository,
+by the same layout that the [Git check](#caches-that-hold-a-git-repository) refuses,
+because the entry is then in a Git repository.
+It refuses the entry when it cannot read one of the names that decide this,
+for a reason other than a missing entry.
+An example is a project or session folder in which a program ran `git init`.
+The rule checks a session folder as any other entry,
+and deletes the whole folder when it passes.
+When a session folder changed within the period or is refused,
+the rule checks each entry in its `scratchpad` folder instead,
+and selects the stale entries that pass.
+The rule leaves everything else in `claude-<uid>` alone,
+including other files and folders beside the project folders.
+When it deletes a whole session folder, it deletes everything in it,
+including `tasks`;
+when it selects scratchpad entries instead,
+it leaves the other folders in the session folder, such as `tasks`, alone.
+The report counts the session folders and the scratchpad entries
+that changed within the period with the other recent entries.
+
+Earlier versions of Plonge deleted a stale `claude-<uid>` folder as a whole,
+with everything in it, and kept a recent one as a whole.
+Now a stale `claude-<uid>` folder keeps the files and folders
+that are not session folders,
+and a session that changed recently, or that a process uses,
+can lose the stale entries in its scratchpad.
+
+With `--apply`, Plonge refuses a selected entry in `claude-<uid>`
+that is not a session folder or a scratchpad entry.
+It opens each folder on the way to a session folder again,
+through the folder before it, and refuses the entry
+when one of those folders became a symlink or fails another of these checks.
+Before and after it measures the entry's size, right before the deletion,
+it checks those folders for a Git repository again,
+and checks that the path of each of those folders, and of the entry,
+still names the folder or file that it checked,
+and refuses the entry when one was replaced.
+It also reads the name of the entry and of each of those folders
+through the open folder that holds it,
+and refuses the entry when one no longer has its exact name on disk,
+as after a rename that changes only the case of `claude-<uid>`.
+The check that a session folder is a folder uses the same status
+that gives the device and inode that the deletion checks.

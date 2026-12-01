@@ -41,7 +41,7 @@ type Entry struct {
 	Targets []string `json:"targets,omitempty"`
 	// Note says why Path is a fallback, why Bytes is the size of Path
 	// although the rule has targets, or, for the tmpdir rule,
-	// how many entries it kept without checking them.
+	// how many recent and system-managed entries it kept without checking them.
 	Note string `json:"note,omitempty"`
 	// WholeCache is true when Bytes is the size of the whole cache
 	// of a prune rule, whose tool removes only the part that its policy selects.

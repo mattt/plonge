@@ -112,11 +112,15 @@ type tmpPolicy struct {
 	cutoff time.Time
 	// mounts are the mount points in the temporary directory, by path.
 	mounts map[string]bool
+	// folder is true when the stale entry must be a folder,
+	// as a session folder must.
+	folder bool
 }
 
-// tmpPolicy returns the policy for the stale entry name in t.
-func (r Runner) tmpPolicy(t *tmpDir, name string, cutoff time.Time, mounts map[string]bool) tmpPolicy {
-	return tmpPolicy{entry: filepath.Join(t.path, name), dev: t.id.dev, uid: uint32(os.Getuid()), cutoff: cutoff, mounts: mounts}
+// tmpPolicy returns the policy for the stale entry at rel,
+// a slash-separated path in t.
+func (r Runner) tmpPolicy(t *tmpDir, rel string, cutoff time.Time, mounts map[string]bool) tmpPolicy {
+	return tmpPolicy{entry: filepath.Join(t.path, filepath.FromSlash(rel)), dev: t.id.dev, uid: uint32(os.Getuid()), cutoff: cutoff, mounts: mounts}
 }
 
 // tmpCheck checks the file name in parent and everything in it,
@@ -131,6 +135,11 @@ func (r Runner) tmpCheck(parent *os.Root, name, rel string, pol tmpPolicy, ids m
 	}
 	if rel == "" && info.Mode()&fs.ModeSymlink != 0 {
 		return "is a symlink"
+	}
+	// This status gives the identity that the deletion checks,
+	// so the type check holds for what plonge deletes.
+	if rel == "" && pol.folder && !info.IsDir() {
+		return "is not a folder"
 	}
 	if reason := r.tmpInfoRefusal(info, rel, pol); reason != "" {
 		return reason

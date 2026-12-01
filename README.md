@@ -215,6 +215,12 @@ only when it and everything in it last changed at least 24 hours ago;
 `tmpdir_age_hours` in your rules file changes that period.
 It leaves alone names that the system manages, such as `com.apple.*`
 and `systemd-private-*`.
+In your `claude-<uid>` folder, where Claude Code keeps a folder for each session,
+it selects stale session folders, or the stale entries in a session's `scratchpad`,
+and leaves everything else in that folder alone.
+It never deletes a `claude-<uid>` folder as a whole, of any user,
+so a stale one keeps the files beside its session folders,
+while a session that changed recently can still lose old scratchpad entries.
 It refuses an entry that is a symlink, is or holds another user's file or a mount point, including a bind mount,
 holds a socket or a recent file, holds a Git repository,
 or that a running process uses, by the same check as for project caches.
