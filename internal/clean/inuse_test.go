@@ -3,12 +3,15 @@ package clean
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mattt/plonge/internal/procs"
+	"github.com/mattt/plonge/internal/rules"
+	"github.com/mattt/plonge/internal/scan"
 )
 
 // fakeInspector returns a fixed snapshot or error and counts its calls.
@@ -32,7 +35,7 @@ func TestInUseStopsDeletion(t *testing.T) {
 		{PID: 4312, Name: "python3.12", Files: []procs.File{{Use: procs.UseArgs, Path: filepath.Join(venv, "bin", "python")}}},
 	}}}
 	opts := quietOpts(true)
-	opts.InUse = InUseChecker(context.Background(), insp, time.Now)
+	opts.InUse = InUsePathsChecker(context.Background(), insp, time.Now)
 	res := Run(context.Background(), roots, sizes, opts)
 	if res.Skipped != 1 || res.Failed != 0 || insp.calls != 1 {
 		t.Fatalf("%d calls, result = %+v", insp.calls, res)
@@ -58,7 +61,7 @@ func TestInUseErrorSkipsEveryCache(t *testing.T) {
 	root := repoWith(t)
 	roots, sizes := scanOne(t, root)
 	opts := quietOpts(true)
-	opts.InUse = InUseChecker(context.Background(), &fakeInspector{err: errors.New("lsof failed: exit status 1")}, time.Now)
+	opts.InUse = InUsePathsChecker(context.Background(), &fakeInspector{err: errors.New("lsof failed: exit status 1")}, time.Now)
 	res := Run(context.Background(), roots, sizes, opts)
 	if res.Skipped != 2 {
 		t.Fatalf("result = %+v", res)
@@ -97,5 +100,47 @@ func TestInUseCheckerRefreshes(t *testing.T) {
 	now = now.Add(time.Minute)
 	if reason := check("/code/app/.venv"); !strings.Contains(reason, "ps is not installed") {
 		t.Errorf("reason after a failed snapshot: %q", reason)
+	}
+}
+
+// TestInUseThroughAliasStopsDeletion skips a cache at deletion when a
+// process names it only through the path of a root given through a symlink.
+func TestInUseThroughAliasStopsDeletion(t *testing.T) {
+	isolateGit(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dir, "srv", "app")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git(t, app, "init", "-q")
+	write(t, filepath.Join(app, ".gitignore"), ".venv/\n")
+	git(t, app, "add", ".")
+	git(t, app, "commit", "-q", "-m", "init")
+	write(t, filepath.Join(app, ".venv", "bin", "python"), "x")
+	if err := os.Symlink(filepath.Join(dir, "srv"), filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(dir, "alias", "app")
+	physical, spellings, _ := scan.ResolveRoots([]string{viaAlias})
+	roots := scan.Run(context.Background(), physical, rules.Default(), spellings)
+	sizes := scan.Measure(context.Background(), roots)
+	if len(roots[0].Candidates) != 1 {
+		t.Fatalf("candidates %+v", roots[0].Candidates)
+	}
+	// The process starts after the scan, so only the check at deletion sees it.
+	insp := &fakeInspector{snap: &procs.Snapshot{Processes: []procs.Process{
+		{PID: 4312, Name: "python3.12", Files: []procs.File{{Use: procs.UseArgs, Path: filepath.Join(viaAlias, ".venv", "bin", "python")}}},
+	}}}
+	opts := quietOpts(true)
+	opts.InUse = InUsePathsChecker(context.Background(), insp, time.Now)
+	res := Run(context.Background(), roots, sizes, opts)
+	if res.Skipped != 1 || !strings.HasPrefix(res.Items[0].Reason, "in use by python3.12 (PID 4312)") {
+		t.Errorf("result %+v", res)
+	}
+	if !exists(filepath.Join(app, ".venv")) {
+		t.Error("the cache is gone")
 	}
 }

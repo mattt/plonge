@@ -149,3 +149,44 @@ func TestReadProjectsMissingDir(t *testing.T) {
 		t.Errorf("got %+v, %v; want nothing", got, err)
 	}
 }
+
+// TestReadProjectsSkipsGlobalThroughSymlink leaves out a config in the
+// home directory that a link reaches through a symlink to the home.
+func TestReadProjectsSkipsGlobalThroughSymlink(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tmp, "home")
+	alias := filepath.Join(tmp, "alias")
+	touch(t, filepath.Join(home, ".tool-versions"))
+	touch(t, filepath.Join(home, ".config", "mise", "config.toml"))
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	env := Env{Home: home, MiseStateDir: filepath.Join(tmp, "state"), MiseSystemConfDir: filepath.Join(tmp, "etc")}
+	dir := env.TrackedConfigsDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"home":   filepath.Join(alias, ".tool-versions"),
+		"global": filepath.Join(alias, ".config", "mise", "config.toml"),
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := ReadProjects(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Roots) != 0 {
+		t.Errorf("roots = %q, want none", got.Roots)
+	}
+	// The same holds when the home directory is given through the symlink.
+	env.Home = alias
+	if got, err := ReadProjects(env); err != nil || len(got.Roots) != 0 {
+		t.Errorf("home through a symlink: roots = %q, %v", got.Roots, err)
+	}
+}

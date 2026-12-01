@@ -43,6 +43,10 @@ type Rules struct {
 	// Skip are directory names that the walk never enters.
 	// A name in Names still matches; plonge reports it and does not enter it.
 	Skip []string
+	// Protect are patterns for the checkouts whose caches plonge keeps,
+	// in order, without an entry that appears again later;
+	// see ProtectPattern and ProtectedBy.
+	Protect []string
 	// Global are the caches outside any project.
 	Global []Global
 }
@@ -140,6 +144,7 @@ type file struct {
 	// RefuseInside is refuse_inside; see Rules.RefuseInside.
 	RefuseInside map[string][]string `toml:"refuse_inside"`
 	Skip         []string            `toml:"skip"`
+	Protect      []string            `toml:"protect"`
 	Global       []Global            `toml:"global"`
 }
 
@@ -199,6 +204,13 @@ func parse(data, name string) (file, error) {
 		if !validName(n) {
 			return f, fmt.Errorf("%s: invalid skip name %q", name, n)
 		}
+	}
+	for i, p := range f.Protect {
+		pattern, err := ProtectPattern(p)
+		if err != nil {
+			return f, fmt.Errorf("%s: protect: %w", name, err)
+		}
+		f.Protect[i] = pattern
 	}
 	seen := map[string]bool{}
 	for _, g := range f.Global {
@@ -464,7 +476,7 @@ func Default() Rules {
 	return merge(Rules{Beside: map[string][]string{}, RefuseInside: map[string][]string{}}, f)
 }
 
-// merge adds the names and skip names in f to r,
+// merge adds the names and skip names in f to r, appends its protect patterns,
 // replaces each beside entry, each refuse_inside entry, and each global rule with the same id, adds new global rules,
 // and sets the quiet period and the tmpdir age when f has them.
 func merge(r Rules, f file) Rules {
@@ -475,6 +487,7 @@ func merge(r Rules, f file) Rules {
 		QuietHours:     r.QuietHours,
 		TmpDirAgeHours: r.TmpDirAgeHours,
 		Skip:           slices.Clone(r.Skip),
+		Protect:        slices.Clone(r.Protect),
 		Global:         slices.Clone(r.Global),
 	}
 	for k, v := range r.Beside {
@@ -499,6 +512,7 @@ func merge(r Rules, f file) Rules {
 			out.Skip = append(out.Skip, n)
 		}
 	}
+	out.Protect = dedupe(append(out.Protect, f.Protect...))
 	if f.QuietHours != nil {
 		out.QuietHours = *f.QuietHours
 	}

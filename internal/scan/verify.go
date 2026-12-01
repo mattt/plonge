@@ -11,7 +11,16 @@ import (
 // The candidate must come from Detect on root.
 // It returns a reason when the candidate has changed and must be skipped,
 // and an error when the check itself failed.
+// It applies the protect patterns of the scan; see VerifyWith.
 func Verify(ctx context.Context, root string, c Candidate) (reason string, err error) {
+	return VerifyWith(ctx, root, c, nil)
+}
+
+// VerifyWith is Verify, but when patterns is not nil, it calls patterns
+// for the protect patterns after every other check, just before
+// it checks protection, so that a pattern added during the slower checks counts.
+// A failed call skips the candidate.
+func VerifyWith(ctx context.Context, root string, c Candidate, patterns func() ([]string, error)) (reason string, err error) {
 	info, err := os.Lstat(c.Path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -49,11 +58,34 @@ func Verify(ctx context.Context, root string, c Candidate) (reason string, err e
 	if _, reason := guardCache(ctx, c, false); reason != "" {
 		return reason, nil
 	}
+	verifyStep("guard")
 	if reason := insideRefusal(c); reason != "" {
+		return reason, nil
+	}
+	// Last, just before deletion: read the patterns again, list the
+	// SwiftPM checkouts again, find the enclosing checkouts again,
+	// and check them all, since any of them may have changed
+	// during the slower checks above.
+	if patterns != nil {
+		verifyStep("reload")
+		p, err := patterns()
+		if err != nil {
+			return "protected: cannot read the protect patterns: " + err.Error(), nil
+		}
+		c.patterns = p
+	}
+	reason, managed := listManaged(c)
+	if reason != "" {
+		return reason, nil
+	}
+	if reason := protectRefusal(ctx, root, c, managed); reason != "" {
 		return reason, nil
 	}
 	return "", nil
 }
+
+// verifyStep lets a test see the order of VerifyWith's checks.
+var verifyStep = func(step string) {}
 
 // Inside reports whether path is strictly below dir.
 func Inside(path, dir string) bool {

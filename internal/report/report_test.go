@@ -373,3 +373,40 @@ func TestWriteCleanProcesses(t *testing.T) {
 		t.Errorf("JSON refused = %v", got.Refused)
 	}
 }
+
+func TestWriteProtected(t *testing.T) {
+	var b strings.Builder
+	marked := writeProtected(&b, []scan.Protection{
+		{Repository: "/home/u/srv/bot", Mark: "/home/u/srv/bot/.git/plonge-protect", Note: "bot.service", Caches: 14},
+		{Repository: "/srv/api", Pattern: "/srv/*", Caches: 1},
+		{Repository: "/srv/web", Error: "cannot resolve /srv/web: permission denied", Caches: 2},
+		{Repository: "/srv/db", Mark: "/srv/db/.git/plonge-protect", Error: "cannot check the mark at /srv/db/.git/plonge-protect: permission denied", Caches: 1},
+	}, "/home/u")
+	want := "Protected ~/srv/bot: 14 caches kept (bot.service); mark at ~/srv/bot/.git/plonge-protect\n" +
+		"Protected /srv/api: 1 cache kept; protect lists /srv/*\n" +
+		"Protected /srv/web: 2 caches kept; cannot resolve /srv/web: permission denied\n" +
+		"Protected /srv/db: 1 cache kept; cannot check the mark at /srv/db/.git/plonge-protect: permission denied\n"
+	if !marked || b.String() != want {
+		t.Errorf("marked %v, output:\n%s\nwant:\n%s", marked, b.String(), want)
+	}
+	b.Reset()
+	if writeProtected(&b, []scan.Protection{{Repository: "/srv/api", Pattern: "/srv/*", Caches: 1}}, "") {
+		t.Error("a pattern alone reports a mark")
+	}
+	b.Reset()
+	if writeProtected(&b, []scan.Protection{{Repository: "/srv/db", Mark: "/srv/db/.git/plonge-protect", Error: "cannot check the mark", Caches: 1}}, "") {
+		t.Error("a mark that plonge could not check reports a mark")
+	}
+}
+
+func TestBuildCombinesProtectedCheckouts(t *testing.T) {
+	roots := []scan.Root{
+		{Path: "/srv/app/a", Protected: []scan.Protection{{Project: "/srv/app/a", Repository: "/srv/app", Mark: "/m", Caches: 2}}},
+		{Path: "/srv/app/b", Protected: []scan.Protection{{Project: "/srv/app/b", Repository: "/srv/app", Mark: "/m", Caches: 3}}},
+	}
+	r := Build(roots, make([][]int64, 2), 24, 0, now)
+	want := []scan.Protection{{Project: "/srv/app/a", Repository: "/srv/app", Mark: "/m", Caches: 5}}
+	if !reflect.DeepEqual(r.Protected, want) {
+		t.Errorf("protected %+v, want %+v", r.Protected, want)
+	}
+}

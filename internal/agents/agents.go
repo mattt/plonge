@@ -184,11 +184,28 @@ func shorten(s string, n int) string {
 }
 
 // busyIn reports whether a directory in cwds is at or below root.
+// It compares the paths, and then each folder of a working directory
+// with root by identity on disk, so that a path in other case,
+// on a file system that ignores case, or through a bind mount, still counts.
 func busyIn(root string, cwds []string) bool {
 	root = real(root)
 	for _, cwd := range cwds {
 		if cwd == root || strings.HasPrefix(cwd, strings.TrimSuffix(root, "/")+"/") {
 			return true
+		}
+	}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		return false
+	}
+	for _, cwd := range cwds {
+		for d := cwd; ; d = filepath.Dir(d) {
+			if info, err := os.Stat(d); err == nil && os.SameFile(info, rootInfo) {
+				return true
+			}
+			if d == filepath.Dir(d) {
+				break
+			}
 		}
 	}
 	return false
@@ -241,7 +258,13 @@ func applyClaude(roots []scan.Root, home string) scan.Source {
 			continue
 		}
 		var newest time.Time
-		for _, name := range matchingFolders(folders, roots[i].Path) {
+		// An agent can work in a root through any path that names it,
+		// and Claude Code names its folder after that path.
+		names := matchingFolders(folders, roots[i].Path)
+		for _, sp := range roots[i].Spellings {
+			names = append(names, matchingFolders(folders, sp.As)...)
+		}
+		for _, name := range names {
 			if t := newestTranscript(filepath.Join(dir, name)); t.After(newest) {
 				newest = t
 			}

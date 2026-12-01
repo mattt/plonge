@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/mattt/plonge/internal/disk"
 	"github.com/mattt/plonge/internal/engine"
@@ -19,6 +21,7 @@ import (
 	"github.com/mattt/plonge/internal/mcpserver"
 	"github.com/mattt/plonge/internal/mise"
 	"github.com/mattt/plonge/internal/report"
+	"github.com/mattt/plonge/internal/scan"
 )
 
 const usage = `Usage: plonge <command> [options]
@@ -26,11 +29,13 @@ const usage = `Usage: plonge <command> [options]
 Plonge finds the caches that developer tools and coding agents leave on disk.
 
 Commands:
-  scan    Report project caches; delete nothing
-  clean   Delete caches in quiet projects (a dry run unless --apply)
-  disk    Print the free space on your home directory's volume
-  mcp     Serve scan, clean, and disk to coding agents over stdio
-  version Print the version of Plonge (also --version)
+  scan      Report project caches; delete nothing
+  clean     Delete caches in quiet projects (a dry run unless --apply)
+  protect   Keep every project cache in a Git checkout
+  unprotect Remove the protection that protect added
+  disk      Print the free space on your home directory's volume
+  mcp       Serve scan, clean, and disk to coding agents over stdio
+  version   Print the version of Plonge (also --version)
 
 Run "plonge <command> --help" for the options of a command.
 `
@@ -54,6 +59,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runScan(args[1:], stdout, stderr)
 	case "clean":
 		return runClean(args[1:], stdout, stderr)
+	case "protect":
+		return runProtect(args[1:], stdout, stderr)
+	case "unprotect":
+		return runUnprotect(args[1:], stdout, stderr)
 	case "disk":
 		return runDisk(args[1:], stdout, stderr)
 	case "mcp":
@@ -72,6 +81,8 @@ A root outside one is skipped, but the roots inside it are still scanned.
 Scan refuses a cache that is or holds a Git repository,
 other than the unchanged dependency clones that SwiftPM can restore,
 or that holds an entry that its rule's refuse_inside paths protect, and lists it.
+It keeps the caches in a checkout that plonge protect marked or that a
+protect pattern in the rules file matches, and lists each such checkout.
 Scan deletes nothing. With --global, it also reports global caches.
 
 Options:
@@ -135,6 +146,42 @@ func parse(fs *flag.FlagSet, usage string, args []string, stdout, stderr io.Writ
 	return 0, true
 }
 
+// parseDir parses args with fs as parse does, and also takes
+// one directory argument before or after the options.
+// The directory is "." when args have none.
+func parseDir(fs *flag.FlagSet, usage string, args []string, stdout, stderr io.Writer) (dir string, code int, ok bool) {
+	var parseOut strings.Builder
+	fs.SetOutput(&parseOut)
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), usage)
+		fs.PrintDefaults()
+	}
+	dir = "."
+	for i := 0; ; i++ {
+		if err := fs.Parse(args); err != nil {
+			if err == flag.ErrHelp {
+				fs.SetOutput(stdout)
+				fs.Usage()
+				return "", 0, false
+			}
+			fmt.Fprint(stderr, parseOut.String())
+			return "", 2, false
+		}
+		if fs.NArg() == 0 {
+			return dir, 0, true
+		}
+		if i > 0 {
+			fmt.Fprintf(stderr, "plonge %s: unexpected argument %q\n", fs.Name(), fs.Arg(0))
+			return "", 2, false
+		}
+		if dir = fs.Arg(0); dir == "" {
+			fmt.Fprintf(stderr, "plonge %s: empty directory\n", fs.Name())
+			return "", 2, false
+		}
+		args = fs.Args()[1:]
+	}
+}
+
 func checkRoots(name string, o scanOptions, stderr io.Writer) bool {
 	if o.noMise && len(o.roots) == 0 {
 		fmt.Fprintf(stderr, "plonge %s: --no-mise needs at least one --root\n", name)
@@ -192,6 +239,8 @@ Use --include-active to select them too. Projects that Paseo reports as busy
 (with a running or initializing agent) are excluded. If paseo is on PATH but
 its status cannot be read, every project is busy and nothing is deleted;
 fix Paseo, or remove paseo from PATH for that run.
+Clean keeps every cache in a protected checkout; no option overrides that.
+Run plonge unprotect <dir> to remove a mark.
 
 With --global, clean works only on caches outside projects:
 it lists each rule's cleanup action, and with --apply it runs eligible actions.
@@ -277,6 +326,199 @@ func runClean(args []string, stdout, stderr io.Writer) int {
 	}
 	if res.Failed > 0 || len(res.Errors) > 0 {
 		return 1
+	}
+	return 0
+}
+
+const protectUsage = `Usage: plonge protect [<dir>] [--note <text>]
+
+Protect marks the Git checkout that holds <dir>, or the current directory,
+so that scan and clean keep every project cache in it,
+even while the service that runs from it is stopped.
+The mark is a file named plonge-protect in the checkout's Git directory,
+at the path that "git rev-parse --git-path plonge-protect" prints.
+git clean does not remove it. A linked worktree has its own mark,
+so a mark on a main checkout does not cover its linked worktrees.
+With --note, the mark holds the note as its one line, of at most
+200 characters, and scan and clean show it. Without --note, an existing
+note stays. A note replaces the mark in one step, even when it is the same.
+Protect prints the path of the mark.
+Running protect again without --note changes nothing.
+No option of clean overrides the protection. Run plonge unprotect <dir> to remove
+the mark; a protect pattern in the rules file can still protect the checkout.
+
+Options:
+`
+
+func runProtect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("protect", flag.ContinueOnError)
+	note := fs.String("note", "", "keep `text`, one line, in the mark, such as the service name")
+	dir, code, ok := parseDir(fs, protectUsage, args, stdout, stderr)
+	if !ok {
+		return code
+	}
+	setNote := flagGiven(fs, "note")
+	if msg := checkNote(*note); msg != "" {
+		fmt.Fprintf(stderr, "plonge protect: --note %s\n", msg)
+		return 2
+	}
+	top, mark, err := scan.FindMark(context.Background(), dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "plonge protect: %v\n", err)
+		return 1
+	}
+	if err := writeMark(mark, strings.TrimSpace(*note), setNote); err != nil {
+		fmt.Fprintf(stderr, "plonge protect: %v\n", err)
+		return 1
+	}
+	home := mise.EnvFromOS().Home
+	fmt.Fprintf(stdout, "Protected %s: mark at %s\n", report.Tilde(top, home), report.Tilde(mark, home))
+	return 0
+}
+
+// checkNote returns why note cannot be a mark's note, or "".
+func checkNote(note string) string {
+	switch {
+	case !utf8.ValidString(note):
+		return "must be UTF-8 text"
+	case strings.ContainsFunc(note, unicode.IsControl):
+		return "must be one line, without control characters"
+	case utf8.RuneCountInString(strings.TrimSpace(note)) > scan.NoteMax:
+		return fmt.Sprintf("must be at most %d characters", scan.NoteMax)
+	}
+	return ""
+}
+
+// writeMark makes the mark, with the note when setNote is true.
+// A new mark is created only when no file is there, with the mode that
+// the umask leaves of 0644, as for any new file, so a protect without a note
+// cannot replace a note that another protect writes at the same time.
+// An existing mark of any type already protects the checkout,
+// so writeMark changes it only to set the note, and only when it is a file;
+// it replaces the file and keeps its mode.
+func writeMark(mark, note string, setNote bool) error {
+	body := ""
+	if note != "" {
+		body = note + "\n"
+	}
+	info, err := os.Lstat(mark)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		created, err := createMark(mark, body)
+		if err != nil || created || !setNote {
+			return err
+		}
+		// Another protect made the mark in the meantime; set the note on it.
+		if info, err = os.Lstat(mark); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case !setNote:
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot set the note: %s is not a regular file", mark)
+	}
+	return replaceFile(mark, body, info.Mode().Perm())
+}
+
+// createMark creates the mark with body, and reports false
+// when a file is already there.
+func createMark(mark, body string) (bool, error) {
+	f, err := os.OpenFile(mark, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = f.WriteString(body)
+	return true, errors.Join(err, f.Close())
+}
+
+// replaceFile writes body to a new file in the folder of path, with mode,
+// and renames it to path, so that path is never a partial file
+// and an existing file at path is replaced, not changed.
+func replaceFile(path, body string, mode os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, err = f.WriteString(body)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
+}
+
+const unprotectUsage = `Usage: plonge unprotect [<dir>]
+
+Unprotect removes the mark that plonge protect made for the Git checkout
+that holds <dir>, or the current directory, and prints its path.
+Running it again changes nothing.
+Then it applies the protect patterns in the rules file to the checkout's
+paths that it can see: <dir>'s path to it, the path that Git prints, and the
+physical path. It says whether a pattern still protects the checkout,
+or which negation excludes it, and fails when it cannot tell.
+A scan can still match a pattern for a path through another root.
+
+Options:
+`
+
+func runUnprotect(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("unprotect", flag.ContinueOnError)
+	dir, code, ok := parseDir(fs, unprotectUsage, args, stdout, stderr)
+	if !ok {
+		return code
+	}
+	ctx := context.Background()
+	top, mark, err := scan.FindMark(ctx, dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "plonge unprotect: %v\n", err)
+		return 1
+	}
+	env := mise.EnvFromOS()
+	if _, err := os.Lstat(mark); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stdout, "No mark at %s\n", report.Tilde(mark, env.Home))
+	} else if err := os.Remove(mark); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "plonge unprotect: %v\n", err)
+		return 1
+	} else {
+		fmt.Fprintf(stdout, "Removed the mark at %s\n", report.Tilde(mark, env.Home))
+	}
+	rs, err := engine.LoadRules(env)
+	if err != nil {
+		fmt.Fprintf(stderr, "plonge unprotect: cannot tell whether a protect pattern still protects %s: cannot read the rules: %v\n", report.Tilde(top, env.Home), err)
+		return 1
+	}
+	pattern, protected, checked, err := scan.PatternProtection(ctx, dir, rs.Protect)
+	paths := make([]string, len(checked))
+	for i, p := range checked {
+		paths[i] = report.Tilde(p, env.Home)
+	}
+	// A scan through another path, such as a symlink, can still match a pattern.
+	switch {
+	case err != nil:
+		fmt.Fprintf(stderr, "plonge unprotect: cannot tell whether a protect pattern still protects %s: %v\n", report.Tilde(top, env.Home), err)
+		return 1
+	case protected:
+		fmt.Fprintf(stdout, "Still protected %s: protect lists %s\n", report.Tilde(top, env.Home), pattern)
+	case pattern != "":
+		fmt.Fprintf(stdout, "Not protected by a pattern at %s: protect lists %s, which excludes it\n", strings.Join(paths, " or "), pattern)
+	default:
+		fmt.Fprintf(stdout, "No protect pattern matches %s\n", strings.Join(paths, " or "))
 	}
 	return 0
 }

@@ -4,6 +4,7 @@ package mise
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -58,8 +59,11 @@ func (e Env) configDir() string {
 }
 
 // isGlobal reports whether a config file is one of mise's global or system configs.
+// It compares the paths as given and with symlinks resolved, so that a config
+// reached through a symlink to the home directory still counts as global.
 func (e Env) isGlobal(file string) bool {
-	if e.MiseGlobalConfig != "" && filepath.Clean(e.MiseGlobalConfig) == file {
+	files := physicalForms(file)
+	if e.MiseGlobalConfig != "" && hasCommon(files, physicalForms(e.MiseGlobalConfig)) {
 		return true
 	}
 	sys := e.MiseSystemConfDir
@@ -67,13 +71,53 @@ func (e Env) isGlobal(file string) bool {
 		sys = "/etc/mise"
 	}
 	for _, dir := range []string{e.configDir(), sys} {
-		if within(file, filepath.Clean(dir)) {
-			return true
+		for _, f := range files {
+			for _, d := range physicalForms(dir) {
+				if within(f, d) {
+					return true
+				}
+			}
 		}
 	}
 	// A config file whose project root is the home directory,
 	// such as ~/.tool-versions or ~/.config/mise.toml, applies everywhere.
-	return e.Home != "" && ProjectRoot(file) == filepath.Clean(e.Home)
+	// Compare the folder that the config is in, as mise found it,
+	// with home by identity on disk: the config file itself can be
+	// a symlink to a file elsewhere, as in a dotfiles checkout.
+	if e.Home == "" {
+		return false
+	}
+	homes := physicalForms(e.Home)
+	for _, f := range files {
+		if slices.Contains(homes, ProjectRoot(f)) {
+			return true
+		}
+	}
+	return sameFolder(ProjectRoot(filepath.Clean(file)), e.Home)
+}
+
+// sameFolder reports whether a and b are the same folder on disk.
+func sameFolder(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
+}
+
+// physicalForms returns path, cleaned, and the path with symlinks resolved
+// when it differs.
+func physicalForms(path string) []string {
+	out := []string{filepath.Clean(path)}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil && resolved != out[0] {
+		out = append(out, resolved)
+	}
+	return out
+}
+
+func hasCommon(a, b []string) bool {
+	return slices.ContainsFunc(a, func(x string) bool { return slices.Contains(b, x) })
 }
 
 // Projects is the result of reading mise's tracked configs.

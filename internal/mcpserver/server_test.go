@@ -40,7 +40,11 @@ func env(t *testing.T) (home, project string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	home = t.TempDir()
+	// Plonge reports physical paths, so use a home without symlinks,
+	// as the temporary directory on macOS is not.
+	if home, err = filepath.EvalSymlinks(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))

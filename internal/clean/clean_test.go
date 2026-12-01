@@ -2,6 +2,7 @@ package clean
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,13 @@ import (
 
 func isolateGit(t *testing.T) {
 	t.Helper()
+	// Variables from a calling Git, such as a hook, would point the test's
+	// own Git commands at another repository.
+	for _, name := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_AUTHOR_NAME", "Test")
@@ -428,5 +436,58 @@ func TestRemoveContentsKeepsNamedEntries(t *testing.T) {
 	}
 	if !exists(filepath.Join(dir, "bundler", "git", "f")) {
 		t.Error("deleted a kept entry")
+	}
+}
+
+// TestApplyReadsProtectPatternsAgain skips each cache whose checkout
+// the patterns read just before deletion protect, or when they cannot be read.
+func TestApplyReadsProtectPatternsAgain(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		patterns func(root string) ([]string, error)
+		reason   func(root string) string
+	}{
+		{
+			name:     "new pattern",
+			patterns: func(root string) ([]string, error) { return []string{root}, nil },
+			reason:   func(root string) string { return "protected: protect lists " + root },
+		},
+		{
+			name:     "unreadable rules",
+			patterns: func(string) ([]string, error) { return nil, errors.New("bad rules") },
+			reason:   func(string) string { return "protected: cannot read the protect patterns: bad rules" },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := repoWith(t)
+			roots, sizes := scanOne(t, root)
+			opts := quietOpts(true)
+			opts.ProtectPatterns = func() ([]string, error) { return tt.patterns(root) }
+			res := Run(context.Background(), roots, sizes, opts)
+			if res.Skipped != 2 {
+				t.Fatalf("result = %+v", res)
+			}
+			for _, it := range res.Items {
+				if it.Status != Skipped || it.Reason != tt.reason(root) || !exists(it.Path) {
+					t.Errorf("item %+v: exists %v", it, exists(it.Path))
+				}
+			}
+		})
+	}
+}
+
+func TestRunCombinesProtectedCheckouts(t *testing.T) {
+	roots := []scan.Root{
+		{Path: "/srv/app/a", Protected: []scan.Protection{{Project: "/srv/app/a", Repository: "/srv/app", Pattern: "/srv/*", Caches: 2}}},
+		{Path: "/srv/app/b", Protected: []scan.Protection{{Project: "/srv/app/b", Repository: "/srv/app", Pattern: "/srv/*", Caches: 3}}},
+		{Path: "/srv/web", Protected: []scan.Protection{{Project: "/srv/web", Repository: "/srv/web", Pattern: "/srv/*", Caches: 1}}},
+	}
+	res := Run(context.Background(), roots, make([][]int64, 3), quietOpts(false))
+	want := []scan.Protection{
+		{Project: "/srv/app/a", Repository: "/srv/app", Pattern: "/srv/*", Caches: 5},
+		{Project: "/srv/web", Repository: "/srv/web", Pattern: "/srv/*", Caches: 1},
+	}
+	if !reflect.DeepEqual(res.Protected, want) {
+		t.Errorf("protected %+v, want %+v", res.Protected, want)
 	}
 }
