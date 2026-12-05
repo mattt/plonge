@@ -431,3 +431,35 @@ func TestGitRefusalKeptNameThatSharesAMarker(t *testing.T) {
 		})
 	}
 }
+
+// TestGitRefusalOfAGitEntryWithATrailingSlash checks that a walk root
+// spelled with trailing separators is refused as the same root without
+// them, including a .git symlink to a folder, which the trailing
+// separator resolves.
+func TestGitRefusalOfAGitEntryWithATrailingSlash(t *testing.T) {
+	for _, tc := range []struct{ name, entry, suffix string }{
+		{".git directory", ".git", "/"},
+		{".git directory, two slashes", ".git", "//"},
+		{".GIT directory", ".GIT", "/"},
+		{".git symlink to a folder", ".git", "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tc.entry)
+			if strings.Contains(tc.name, "symlink") {
+				mkdir(t, filepath.Join(dir, "target"))
+				symlinkTo(filepath.Join(dir, "target"))(t, path)
+			} else {
+				mkdir(t, path)
+			}
+			lookUpWithoutCase(t)
+			const want = "contains a Git repository at .."
+			if got := GitRefusal(path + tc.suffix); got != want {
+				t.Errorf("GitRefusal = %q, want %q", got, want)
+			}
+			if _, reasons := GuardedSizes([]string{path + tc.suffix}, []bool{true}, nil); reasons[0] != want {
+				t.Errorf("GuardedSizes reason = %q, want %q", reasons[0], want)
+			}
+		})
+	}
+}

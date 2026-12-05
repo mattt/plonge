@@ -182,7 +182,7 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 			return nil
 		}
 		if guard && path == dir {
-			if r := rootGitReason(dir, d, layout, &repos); r != "" {
+			if r := rootGitReason(dir, layout, &repos); r != "" {
 				reason = r
 				return fs.SkipAll
 			}
@@ -373,7 +373,7 @@ func gitReason(dir, path string, keep []string, counts func(fs.FileInfo) bool, l
 	return ""
 }
 
-// rootGitReason returns why dir, the root of a walk whose entry is d,
+// rootGitReason returns why dir, the root of a walk,
 // is itself a Git entry that gitReason refuses in the folder that holds dir:
 // that folder's .git entry of any type, or a HEAD that is not a directory
 // in a Git directory. It looks up .git and HEAD in that folder
@@ -381,12 +381,19 @@ func gitReason(dir, path string, keep []string, counts func(fs.FileInfo) bool, l
 // so that the file system's own name matching decides,
 // as gitReason describes; a name such as .GIT or head counts.
 // It refuses dir when it cannot read dir's status or a lookup fails.
-func rootGitReason(dir string, d fs.DirEntry, layout *packageLayout, repos *[]managedRepo) string {
-	parent := filepath.Dir(dir)
-	if parent == dir {
+// It reads dir without its trailing separators, because they would
+// make the folder that holds dir dir itself and resolve a symlink.
+func rootGitReason(dir string, layout *packageLayout, repos *[]managedRepo) string {
+	sep := string(filepath.Separator)
+	root := strings.TrimRight(dir, sep)
+	if root == "" {
+		root = sep
+	}
+	parent := filepath.Dir(root)
+	if parent == root {
 		return ""
 	}
-	info, err := d.Info()
+	info, err := os.Lstat(root)
 	if err != nil {
 		return "cannot check for Git repositories: " + err.Error()
 	}
