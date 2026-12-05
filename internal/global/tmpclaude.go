@@ -1,6 +1,7 @@
 package global
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -140,7 +141,9 @@ func (c *tmpChain) Close() {
 // openChain opens each folder on rel, a slash-separated path in root,
 // or none when rel is ".". It refuses a folder on the way that is a symlink
 // or not a folder, belongs to another user, is on another file system
-// or is a mount point, or is protected by macOS.
+// or is a mount point, or is protected by macOS,
+// and stops at a folder that is another location that the rule keeps
+// apart from root, so that it never reads or deletes in that location.
 // The error wraps fs.ErrNotExist when a folder on the way does not exist.
 func (r Runner) openChain(root *tmpRoot, rel string) (*tmpChain, error) {
 	t := root.tmpDir
@@ -166,6 +169,10 @@ func (r Runner) openChain(root *tmpRoot, rel string) (*tmpChain, error) {
 		if !ok {
 			c.Close()
 			return nil, fmt.Errorf("cannot read the identity of its folder %s", folder)
+		}
+		if loc, ok := root.location(id); ok {
+			c.Close()
+			return nil, fmt.Errorf("its folder %s is %s", folder, r.describe(loc))
 		}
 		child, err := openChild(dir, name, id)
 		if err != nil {
@@ -420,16 +427,36 @@ func (c *tmpChain) gitRefusal(r Runner) string {
 	return ""
 }
 
-// tmpRoot is the temporary directory, in which the tmpdir rule
-// selects entries.
+// tmpRoot is a directory in which the tmpdir rule selects entries:
+// the temporary directory, or the second directory, ClaudeTmpDir,
+// in which the rule reads only the current user's claude-<uid> folder.
 type tmpRoot struct {
 	*tmpDir
 	mounts map[string]bool
 	// aliases are the paths that name the directory before plonge
-	// resolves them: the path that $TMPDIR names.
+	// resolves them: the path that $TMPDIR names, and Claude Code's
+	// directory when it is the same directory.
 	aliases []string
 	// name names the directory in a refusal.
 	name string
+	// claudeOnly is true for the second directory.
+	claudeOnly bool
+	// noClaude, when it is not "", is why the rule must not go into
+	// claude-<uid> in this directory: Claude Code's directory is this one
+	// and failed its target check, or plonge cannot tell which it is.
+	noClaude string
+	// locations are the other locations that the rule keeps apart
+	// from this directory, and reserved maps the device and inode
+	// of each of them, and of each folder above it, to the location.
+	// The rule must not delete an entry that is one of them,
+	// because it would delete files there that the rule does not select.
+	locations []tmpLocation
+	reserved  map[fileID]tmpLocation
+	// reserveErr is why plonge could not reserve a location, or "".
+	reserveErr string
+	// claude is Claude Code's directory as claudeLocation found it,
+	// for the temporary directory, which checks it again before removal.
+	claude claudeLoc
 	// snap, used, unders, and ids cache what inUse finds in a snapshot.
 	snap   *procs.Snapshot
 	used   []string
@@ -437,15 +464,86 @@ type tmpRoot struct {
 	ids    map[string]fileID
 }
 
-// relOf returns the slash-separated path of the entry at path in root,
-// and whether it has the shape of an entry that the rule selects there.
-func (root *tmpRoot) relOf(path string) (string, bool) {
-	rel, err := filepath.Rel(root.path, path)
-	if err != nil {
-		return "", false
+// tmpLocation is a directory that the rule keeps apart from a root.
+type tmpLocation struct {
+	path string
+	id   fileID
+	// read is true when the rule reads the location as a root.
+	read bool
+}
+
+// describe names loc in a refusal.
+func (r Runner) describe(loc tmpLocation) string {
+	if loc.read {
+		return r.tilde(loc.path) + ", which the rule also reads"
 	}
-	rel = filepath.ToSlash(rel)
-	return rel, tmpShape(rel)
+	return r.tilde(loc.path) + ", which the rule reserves for Claude Code"
+}
+
+// location returns the location that the folder with identity id is.
+func (root *tmpRoot) location(id fileID) (tmpLocation, bool) {
+	for _, loc := range root.locations {
+		if loc.id == id {
+			return loc, true
+		}
+	}
+	return tmpLocation{}, false
+}
+
+// reserve keeps loc apart from root: it records the identity of loc
+// and of each folder above it. It sets reserveErr when it cannot read
+// one of them, or when loc no longer has its identity.
+func (root *tmpRoot) reserve(loc tmpLocation) {
+	root.locations = append(root.locations, loc)
+	if root.reserved == nil {
+		root.reserved = map[fileID]tmpLocation{}
+	}
+	for dir := loc.path; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			root.reserveErr = "cannot check whether it holds " + loc.path + ": " + err.Error()
+			return
+		}
+		id, ok := identity(info)
+		if !ok {
+			root.reserveErr = "cannot check whether it holds " + loc.path
+			return
+		}
+		if dir == loc.path && id != loc.id {
+			root.reserveErr = "cannot check whether it holds " + loc.path + ", which changed while plonge checked it"
+			return
+		}
+		if _, seen := root.reserved[id]; !seen {
+			root.reserved[id] = loc
+		}
+		if dir == filepath.Dir(dir) {
+			return
+		}
+	}
+}
+
+// reservedRefusal returns why the rule must not delete the entry of root
+// with identity id, because it is or holds another location
+// that the rule keeps apart from root, or "" when it may.
+func (r Runner) reservedRefusal(root *tmpRoot, id fileID) string {
+	if root.reserveErr != "" {
+		return root.reserveErr
+	}
+	loc, ok := root.reserved[id]
+	if !ok {
+		return ""
+	}
+	if loc.id == id {
+		return "is " + r.describe(loc)
+	}
+	return "holds " + r.describe(loc)
+}
+
+// fits reports whether rel, a slash-separated path in root,
+// has the shape of an entry that the rule selects there.
+func (root *tmpRoot) fits(rel string) bool {
+	nested := strings.Contains(rel, "/")
+	return tmpShape(rel) && (!root.claudeOnly || nested) && (root.noClaude == "" || !nested)
 }
 
 // spellings returns path, the entry at rel in root, and the same entry
@@ -637,4 +735,161 @@ func (root *tmpRoot) identityAt(p string) (fileID, error) {
 	}
 	root.ids[p] = id
 	return id, nil
+}
+
+// tmpRootOf returns the root in roots that path is an entry of,
+// with the entry's slash-separated path in it, or nil.
+// It returns the first root in which path has the shape of an entry.
+func tmpRootOf(roots []*tmpRoot, path string) (*tmpRoot, string) {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root.path, path)
+		if err != nil {
+			continue
+		}
+		if rel = filepath.ToSlash(rel); root.fits(rel) {
+			return root, rel
+		}
+	}
+	return nil, ""
+}
+
+// claudeLoc is Claude Code's directory with symlinks resolved,
+// and its identity, or why plonge cannot tell which directory it is.
+type claudeLoc struct {
+	dir    string
+	id     fileID
+	reason string
+}
+
+// claudeLocation resolves Claude Code's directory, ClaudeTmpDir.
+// Its dir is "" when there is none. When ClaudeTmpDir is the path
+// that TmpDir names, it is the temporary directory, main.
+func (r Runner) claudeLocation(main *tmpRoot) claudeLoc {
+	switch {
+	case r.ClaudeTmpDir == "":
+		return claudeLoc{}
+	case filepath.Clean(r.ClaudeTmpDir) == filepath.Clean(r.TmpDir):
+		return claudeLoc{dir: main.path, id: main.id}
+	case !filepath.IsAbs(r.ClaudeTmpDir):
+		return claudeLoc{reason: "it is not an absolute path"}
+	}
+	dir, err := filepath.EvalSymlinks(r.ClaudeTmpDir)
+	if err != nil {
+		return claudeLoc{reason: "cannot resolve it: " + err.Error()}
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return claudeLoc{reason: "cannot check it: " + err.Error()}
+	}
+	id, ok := identity(info)
+	if !ok {
+		return claudeLoc{reason: "cannot read its identity"}
+	}
+	return claudeLoc{dir: dir, id: id}
+}
+
+// claudeMoved returns why Claude Code's directory is no longer
+// the one that the rule found when it opened main, or "".
+func (r Runner) claudeMoved(main *tmpRoot) string {
+	if r.claudeLocation(main) != main.claude {
+		return "Claude Code's directory " + r.tilde(r.ClaudeTmpDir) + " changed while plonge checked it"
+	}
+	return ""
+}
+
+// tmpRoots finds Claude Code's directory, as claudeRoot does,
+// and returns it after main when the rule reads it.
+// The caller must close the second root, when there is one.
+func (r Runner) tmpRoots(ctx context.Context, main *tmpRoot) (roots []*tmpRoot, note string) {
+	second, note := r.claudeRoot(ctx, main)
+	if second != nil {
+		return []*tmpRoot{main, second}, note
+	}
+	return []*tmpRoot{main}, note
+}
+
+// claudeRoot opens ClaudeTmpDir, the second directory in which
+// the rule reads only the current user's claude-<uid> folder,
+// and keeps each root apart from the other.
+// It returns nil when there is no second directory, or when it is
+// the temporary directory, main; then it adds the second directory's path
+// to main's aliases.
+// It also returns nil, with a note that says why the rule did not read it,
+// when the second directory is not an absolute path, cannot be resolved,
+// does not resolve to ClaudeTmpTarget, when that is set,
+// or fails the checks of the temporary directory.
+// Then it keeps the second directory apart from main, when it knows
+// which directory that is; when it does not, or when the second directory
+// is main, it sets main.noClaude.
+// The caller must close a non-nil result.
+func (r Runner) claudeRoot(ctx context.Context, main *tmpRoot) (*tmpRoot, string) {
+	loc := r.claudeLocation(main)
+	main.claude = loc
+	skip := func(reason string) (*tmpRoot, string) {
+		return nil, "did not read " + r.tilde(r.ClaudeTmpDir) + ": " + reason
+	}
+	if loc.reason != "" {
+		// Plonge cannot tell whether Claude Code's directory is main
+		// or is in an entry of main.
+		main.noClaude = "is not read, because plonge cannot check Claude Code's directory " +
+			r.tilde(r.ClaudeTmpDir) + ": " + loc.reason
+		return skip(loc.reason)
+	}
+	if loc.dir == "" {
+		return nil, ""
+	}
+	isMain := loc.id == main.id
+	if r.ClaudeTmpTarget != "" && loc.dir != r.ClaudeTmpTarget {
+		why := "it resolves to " + r.tilde(loc.dir) + ", not " + r.tilde(r.ClaudeTmpTarget)
+		if isMain {
+			main.noClaude = "is in " + r.tilde(r.ClaudeTmpDir) + ", which " + why
+		} else {
+			main.reserve(tmpLocation{path: loc.dir, id: loc.id})
+		}
+		return skip(why)
+	}
+	if isMain {
+		if a := filepath.Clean(r.ClaudeTmpDir); !slices.Contains(main.aliases, a) {
+			main.aliases = append(main.aliases, a)
+		}
+		return nil, ""
+	}
+	t, mounts, reason := r.openRoot(ctx, loc.dir, "directory")
+	if reason == "" && t.id != loc.id {
+		t.Close()
+		main.noClaude = "is not read, because Claude Code's directory " + r.tilde(r.ClaudeTmpDir) + " changed while plonge checked it"
+		return skip("it changed while plonge checked it")
+	}
+	if reason != "" {
+		main.reserve(tmpLocation{path: loc.dir, id: loc.id})
+		return skip(reason)
+	}
+	second := &tmpRoot{tmpDir: t, mounts: mounts, aliases: []string{filepath.Clean(r.ClaudeTmpDir)}, name: "directory " + r.tilde(loc.dir), claudeOnly: true}
+	main.reserve(tmpLocation{path: loc.dir, id: loc.id, read: true})
+	second.reserve(tmpLocation{path: main.path, id: main.id, read: true})
+	return second, ""
+}
+
+// claudeCandidates returns the session folders in the claude-<uid> folder
+// of root, as claudeSessions does, with a note that says what it read.
+// It goes into the folder only by its name on disk, so that its paths
+// spell the folder as the file system does.
+// It adds claude-<uid> to refused when the rule cannot go into it
+// or read it, and then returns no note.
+func (r Runner) claudeCandidates(root *tmpRoot, cutoff time.Time, refused *[]tmpRefusal) (sessions []tmpCandidate, recent int, note string) {
+	names, err := readNames(root.root)
+	if err != nil {
+		*refused = append(*refused, tmpRefusal{root.path, "cannot read: " + err.Error()})
+		return nil, 0, ""
+	}
+	name := claudeName()
+	if !slices.Contains(names, name) {
+		return nil, 0, "found no " + name + " in " + r.tilde(root.path)
+	}
+	sessions, recent, err = r.claudeSessions(root, name, cutoff, refused)
+	if err != nil {
+		*refused = append(*refused, tmpRefusal{filepath.Join(root.path, name), err.Error()})
+		return nil, 0, ""
+	}
+	return sessions, recent, "also read " + name + " in " + r.tilde(root.path)
 }

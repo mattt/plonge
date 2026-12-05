@@ -204,7 +204,7 @@ func TestTmpDirApplyChecksAgain(t *testing.T) {
 
 	res := r.Clean(ctx, entries, Options{Apply: true})
 	o := res.Outcomes[slices.IndexFunc(res.Outcomes, func(o Outcome) bool { return o.ID == "tmpdir" })]
-	if o.Status != Ran || o.Command != tmpCommand(1) || o.FreedBytes <= 0 {
+	if o.Status != Ran || o.Command != tmpCommand(1, "") || o.FreedBytes <= 0 {
 		t.Errorf("outcome = %+v", o)
 	}
 	for name, kept := range map[string]bool{"a": false, "b": true, "c": true, "e": true, "recent": true, "com.apple.thing": true} {
@@ -230,7 +230,7 @@ func TestTmpDirWithoutApplyDeletesNothing(t *testing.T) {
 	ctx := context.Background()
 	res := r.Clean(ctx, r.List(ctx, nil), Options{})
 	o := res.Outcomes[slices.IndexFunc(res.Outcomes, func(o Outcome) bool { return o.ID == "tmpdir" })]
-	if o.Status != WouldRun || o.Command != tmpCommand(1) {
+	if o.Status != WouldRun || o.Command != tmpCommand(1, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "old")); err != nil {
@@ -489,7 +489,7 @@ func TestTmpDirApplyAsksTheProcessInspector(t *testing.T) {
 	// through the symlink, which lsof alone does not report.
 	insp.use(procs.UseArgs, filepath.Join(link, "named", "data"))
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if o.Status != Ran || o.Command != tmpCommand(1) {
+	if o.Status != Ran || o.Command != tmpCommand(1, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	if got := refusedReasons(o.Entry)["named"]; !strings.Contains(got, "whose command line names") {
@@ -571,7 +571,7 @@ func TestTmpDirApplyKeepsAReplacedTemporaryDirectory(t *testing.T) {
 		}
 	}
 	o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
-	if o.Command != tmpCommand(0) {
+	if o.Command != tmpCommand(0, "") {
 		t.Errorf("outcome = %+v", o)
 	}
 	if _, err := os.Stat(filepath.Join(victim, "a", "keep")); err != nil {

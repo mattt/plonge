@@ -257,6 +257,10 @@ and `systemd-private-*`.
 In your `claude-<uid>` folder, where Claude Code keeps a folder for each session,
 it selects stale session folders, or the stale entries in a session's `scratchpad`,
 and leaves everything else in that folder alone.
+Claude Code keeps that folder in `$CLAUDE_CODE_TMPDIR`, or in `/tmp`,
+which on macOS is not the temporary directory,
+so the rule also reads `claude-<uid>` there, and nothing else in that directory,
+and its action names the locations of the entries that it selects.
 It never deletes a `claude-<uid>` folder as a whole, of any user,
 so a stale one keeps the files beside its session folders,
 while a session that changed recently can still lose old scratchpad entries.

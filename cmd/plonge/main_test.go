@@ -54,6 +54,8 @@ func setup(t *testing.T) (home string) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
+	// Keep the tmpdir rule out of the real /tmp, where it reads claude-<uid>.
+	t.Setenv("CLAUDE_CODE_TMPDIR", tmp)
 	for _, name := range []string{"MISE_STATE_DIR", "MISE_CONFIG_DIR", "MISE_GLOBAL_CONFIG_FILE", "CLAUDE_CONFIG_DIR"} {
 		t.Setenv(name, "")
 	}

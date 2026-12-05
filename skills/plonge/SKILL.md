@@ -52,7 +52,8 @@ show them to the user and run a new dry run.
    Global cleanup does not use the project activity or Git checks.
    The `tmpdir` rule deletes old entries in the temporary directory,
    and old Claude Code session folders, or old entries in their scratchpads,
-   in `claude-<uid>` there.
+   in `claude-<uid>` there and in Claude Code's directory
+   (`$CLAUDE_CODE_TMPDIR`, or `/tmp`); its action names where the selected entries are.
    Say that it cannot see a program that will use a path later
    without holding it open now.
 

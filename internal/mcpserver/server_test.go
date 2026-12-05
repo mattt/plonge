@@ -54,6 +54,8 @@ func env(t *testing.T) (home, project string) {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
+	// Keep the tmpdir rule out of the real /tmp, where it reads claude-<uid>.
+	t.Setenv("CLAUDE_CODE_TMPDIR", tmp)
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CEILING_DIRECTORIES", home)
