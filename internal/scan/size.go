@@ -196,10 +196,14 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 		if guard && d.IsDir() {
 			// The entries in dir that keep names stay, so they are not checked.
 			var kept []string
+			var counts func(fs.FileInfo) bool
 			if path == dir {
 				kept = keptNames(dir, keep)
+				if len(kept) > 0 {
+					counts = func(found fs.FileInfo) bool { return !keptEntry(dir, found, kept) }
+				}
 			}
-			if r := gitReason(dir, path, kept, nil, layout, &repos); r != "" {
+			if r := gitReason(dir, path, kept, counts, layout, &repos); r != "" {
 				reason = r
 				return fs.SkipAll
 			}
@@ -408,6 +412,24 @@ func keptNames(dir string, keep []string) []string {
 		}
 	}
 	return kept
+}
+
+// keptEntry reports whether found, the status of an entry that a lookup
+// in dir found, is the entry of one of the names in kept, which the caller
+// keeps, by device and inode, so that a .git or HEAD that keep_names lists
+// by its own spelling, such as head, does not refuse dir.
+// A file with more than one hard link is not, because another name
+// in dir can be a link to it.
+func keptEntry(dir string, found fs.FileInfo, kept []string) bool {
+	if _, _, linked := allocated(found); linked {
+		return false
+	}
+	for _, name := range kept {
+		if info, err := os.Lstat(filepath.Join(dir, name)); err == nil && os.SameFile(info, found) {
+			return true
+		}
+	}
+	return false
 }
 
 // gitLstat looks up name in the folder at dir for gitReason.

@@ -1160,6 +1160,11 @@ keep_names = ["bundler"]
 
 Plonge does not delete, measure, or check a kept entry,
 so a Git repository inside it does not refuse the rule.
+A kept entry also does not count as the path's own `.git` or `HEAD`,
+even when Git reads it under that name, as it reads `head` as `HEAD`
+on a case-insensitive volume.
+A name keeps only the entry with its exact spelling,
+so `keep_names = ["HEAD"]` does not keep an entry named `head`.
 A name matches only directly in the path:
 an entry with the same name deeper down is deleted and checked as usual.
 The action reads `delete contents of <path> except <names> (built in)`.

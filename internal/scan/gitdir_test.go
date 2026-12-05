@@ -336,3 +336,69 @@ func inWorkTree(t *testing.T, path string) {
 	writeFile("ref: refs/heads/main\n")(t, filepath.Join(git, "HEAD"))
 	mkdir(t, path)
 }
+
+// TestGitRefusalKeepsTheEntryThatTheLookupFinds checks that a keep name
+// exempts the .git or HEAD that the lookup finds when it is that entry's
+// exact spelling, and does not when it is another spelling of the name,
+// on a case-insensitive volume and on a case-sensitive one,
+// where .git and HEAD can be other entries than .GIT and head.
+func TestGitRefusalKeepsTheEntryThatTheLookupFinds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		entries []string // the Git entries in the cache, beside objects and refs
+		keep    string
+		// lookup maps the names that the lookup finds to entries;
+		// without it, the lookup compares names without case.
+		lookup map[string]string
+		linked bool // the kept entry has another hard link in the cache
+		want   string
+	}{
+		{"head kept as head", []string{"head"}, "head", nil, false, ""},
+		{"HEAD kept as HEAD", []string{"HEAD"}, "HEAD", nil, false, ""},
+		{"head kept as HEAD", []string{"head"}, "HEAD", nil, false, "is a Git directory"},
+		{"HEAD kept as head", []string{"HEAD"}, "head", nil, false, "is a Git directory"},
+		{".GIT kept as .GIT", []string{".GIT"}, ".GIT", nil, false, ""},
+		{".git kept as .git", []string{".git"}, ".git", nil, false, ""},
+		{".GIT kept as .git", []string{".GIT"}, ".git", nil, false, "is a Git repository"},
+		{".git kept as .GIT", []string{".git"}, ".GIT", nil, false, "is a Git repository"},
+		// On a case-sensitive volume, HEAD and head are two entries,
+		// and the lookup of HEAD finds the one that is not kept.
+		{"head kept beside HEAD", []string{"head", "HEAD-cs"}, "head", map[string]string{"HEAD": "HEAD-cs"}, false, "is a Git directory"},
+		{".GIT kept beside .git", []string{".GIT", ".git-cs"}, ".GIT", map[string]string{".git": ".git-cs"}, false, "is a Git repository"},
+		{"head kept with a hard link", []string{"head"}, "head", nil, true, "is a Git directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := t.TempDir()
+			for _, d := range []string{"objects", "refs"} {
+				mkdir(t, filepath.Join(cache, d))
+			}
+			for _, e := range tc.entries {
+				if strings.HasPrefix(strings.ToLower(e), ".git") {
+					mkdir(t, filepath.Join(cache, e))
+				} else {
+					writeFile("ref: refs/heads/main\n")(t, filepath.Join(cache, e))
+				}
+			}
+			if tc.linked {
+				if err := os.Link(filepath.Join(cache, tc.keep), filepath.Join(cache, "link")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.lookup == nil {
+				lookUpWithoutCase(t)
+			} else {
+				saved := gitLstat
+				gitLstat = func(dir, name string) (fs.FileInfo, error) {
+					if e, ok := tc.lookup[name]; ok && dir == cache {
+						name = e
+					}
+					return os.Lstat(filepath.Join(dir, name))
+				}
+				t.Cleanup(func() { gitLstat = saved })
+			}
+			if got := GitRefusal(cache, tc.keep); got != tc.want {
+				t.Errorf("GitRefusal(keep %q) = %q, want %q", tc.keep, got, tc.want)
+			}
+		})
+	}
+}
