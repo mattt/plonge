@@ -463,3 +463,49 @@ func TestGitRefusalOfAGitEntryWithATrailingSlash(t *testing.T) {
 		})
 	}
 }
+
+// TestGitRefusalOfARootWithASymlinkAndDotDot checks that a walk root
+// with .. after a symlink, which the file system resolves from the
+// symlink's target and not from the folder that holds the symlink,
+// is refused, so that the check does not answer for another path.
+func TestGitRefusalOfARootWithASymlinkAndDotDot(t *testing.T) {
+	dir := t.TempDir()
+	base, target := filepath.Join(dir, "base"), filepath.Join(dir, "target")
+	mkdir(t, base)
+	mkdir(t, target)
+	mkdir(t, filepath.Join(target, "sub"))
+	writeFile("gitdir: /elsewhere\n")(t, filepath.Join(target, ".git"))
+	mkdir(t, filepath.Join(target, "cache"))
+	writeFile("gitdir: /elsewhere\n")(t, filepath.Join(target, "cache", ".git"))
+	mkdir(t, filepath.Join(base, "cache"))
+	symlinkTo(filepath.Join(target, "sub"))(t, filepath.Join(base, "link"))
+	for _, entry := range []string{".git", "cache"} {
+		path := filepath.Join(base, "link") + "/../" + entry
+		t.Run(entry, func(t *testing.T) {
+			const want = "cannot check for Git repositories: its path has .. after a folder name, which a symlink can lead elsewhere"
+			if got := GitRefusal(path); got != want {
+				t.Errorf("GitRefusal(%s) = %q", path, got)
+			}
+			if _, reasons := GuardedSizes([]string{path}, []bool{true}, nil); reasons[0] != want {
+				t.Errorf("GuardedSizes(%s) reason = %q", path, reasons[0])
+			}
+		})
+	}
+}
+
+func TestDotDotAfterName(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/base/link/../cache": true,
+		"base/link/..":        true,
+		"a/./../b":            true,
+		"/base/cache":         false,
+		"../x":                false,
+		"./../../x":           false,
+		"/../x":               false,
+		"/a/..b/c..":          false,
+	} {
+		if got := dotDotAfterName(path); got != want {
+			t.Errorf("dotDotAfterName(%q) = %v, want %v", path, got, want)
+		}
+	}
+}

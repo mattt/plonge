@@ -158,6 +158,8 @@ func matchInside(dir string, elems []string) (string, error) {
 // a Git directory at any depth, which is HEAD beside objects and refs
 // or beside a commondir or gitdir entry, as sharesGitDir describes,
 // or a directory that it cannot read, which could hide either.
+// It also refuses dir when its path has .. after a folder name,
+// as dotDotAfterName describes.
 // It finds .git and HEAD by lookup in each folder, as gitReason describes,
 // and refuses dir when dir is itself such an entry, as rootGitReason describes.
 // With a layout, it does not refuse the repositories that SwiftPM manages:
@@ -170,6 +172,9 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 	var t tally
 	var reason string
 	var repos []managedRepo
+	if guard && dotDotAfterName(dir) {
+		return 0, "cannot check for Git repositories: its path has .. after a folder name, which a symlink can lead elsewhere", nil
+	}
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if guard {
@@ -371,6 +376,27 @@ func gitReason(dir, path string, keep []string, counts func(fs.FileInfo) bool, l
 		return repoReason(dir, path, "a Git directory")
 	}
 	return ""
+}
+
+// dotDotAfterName reports whether path has a .. component after
+// a folder name, as in link/.., which the file system resolves
+// from the folder that a symlink names, but which the walk and its
+// lookups remove as text, so that they would check another path.
+// A .. at the start of a relative path is not removed, so it is allowed.
+func dotDotAfterName(path string) bool {
+	named := false
+	for c := range strings.SplitSeq(filepath.ToSlash(path), "/") {
+		switch c {
+		case "", ".":
+		case "..":
+			if named {
+				return true
+			}
+		default:
+			named = true
+		}
+	}
+	return false
 }
 
 // rootGitReason returns why dir, the root of a walk,
