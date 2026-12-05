@@ -234,8 +234,21 @@ Refused ~/code/web/node_modules: in use by node (PID 911), which has esbuild/bin
 
 With `--json`, the entry in `refused` also has `processes`,
 a list of objects with `pid`, `name`, `user`, `use`, and `path`.
-`use` is `runs`, `open`, `cwd`, `root`, or `args`,
+`use` is `runs`, `open`, `cwd`, `root`, `args`, or `under`,
 and `path` is the path that the process uses.
+On macOS, Plonge runs `lsof` in the C locale and decodes the escaped forms
+that it prints for bytes outside printable ASCII, such as `\xc3\xa9` for `é`.
+`lsof` prints a control character such as 0x01 as `^A`,
+which is also how a name with the two characters `^A` reads,
+so Plonge cannot tell which one the name holds.
+For such a name, `use` is `under`, and `path` is the deepest folder that
+Plonge can decode; every cache at, above, or below that folder counts as in use.
+When such a name is in the process's working directory,
+Plonge still joins a relative path on its command line
+whose `..` components lead back to the folder that it can decode,
+such as `../../shared/.venv/bin/python` from `/srv/jobs/odd^A`;
+a relative path that stays below the name that it cannot decode
+has the `under` use of that folder.
 
 If Plonge cannot list the processes,
 because `lsof` or `ps` is missing, fails, or takes more than 30 seconds,
@@ -546,9 +559,18 @@ Git directory in `.git/worktrees/<name>` does.
 Git's repository layout documentation (`gitrepository-layout`) describes
 these files: such a directory can share its objects and refs
 with another repository and have none of its own.
-Plonge also refuses the cache when it cannot read one of these names
-beside a `HEAD`, for a reason other than a missing entry,
-because that entry could make the folder a Git directory.
+Plonge looks up `.git` and `HEAD` in each folder by name,
+so the volume's own name matching decides, as it does for Git:
+on a case-insensitive volume, such as the default on macOS,
+a `.GIT` folder or a `head` file counts.
+When the path that Plonge checks is itself such an entry,
+as an entry of the temporary directory can be,
+Plonge looks up `.git` and `HEAD` in the folder that holds it
+and refuses the path when the lookup finds it, by device and inode.
+Plonge also refuses the cache when it cannot look up `.git` or `HEAD`
+in a folder, or one of the other names beside a `HEAD`,
+for a reason other than a missing entry,
+because that entry could make the folder a Git repository or a Git directory.
 It also refuses a cache with a directory it cannot read,
 because that directory could hide a repository.
 It checks while measuring the cache and again before deletion,
@@ -1138,6 +1160,21 @@ keep_names = ["bundler"]
 
 Plonge does not delete, measure, or check a kept entry,
 so a Git repository inside it does not refuse the rule.
+A kept entry also does not count as the path's own `.git` or `HEAD`,
+even when Git reads it under that name, as it reads `head` as `HEAD`
+on a case-insensitive volume.
+Plonge does not look up `.git` or `HEAD` when a kept entry has that exact name,
+even when the entry has more than one hard link.
+For a kept entry with another spelling, such as `head`,
+Plonge compares the entry that its lookup finds with the kept entry
+by device and inode.
+The found entry still counts when it is a file with more than one hard link,
+or when an entry that Plonge deletes has the same device and inode,
+because Git could read that other entry.
+A `.git` that counts refuses the path;
+a `HEAD` that counts refuses it only when the path is also a Git directory.
+A name keeps only the entry with its exact spelling,
+so `keep_names = ["HEAD"]` does not keep an entry named `head`.
 A name matches only directly in the path:
 an entry with the same name deeper down is deleted and checked as usual.
 The action reads `delete contents of <path> except <names> (built in)`.
@@ -1422,6 +1459,13 @@ as `s` and the long s (`ſ`) do.
 When it cannot read the device and inode of such a folder
 whose names match the entry's without case, for any reason,
 it treats the entry as in use.
+A process with the `under` use of a folder uses every path below it,
+so when that folder is above the entry's depth,
+even above the directory,
+the check compares it with the entry's folder at the same depth
+by the device and inode of the folders that they name through symlinks,
+such as a symlink that names the directory,
+or by names without case when it cannot read them.
 The rule goes into `claude-<uid>` only by its name on disk,
 so the paths that it checks spell that folder as the file system does.
 When `$CLAUDE_CODE_TMPDIR` is not set,

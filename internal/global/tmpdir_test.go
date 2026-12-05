@@ -815,3 +815,26 @@ func TestTmpRemoveRestoresAFolderThatGainedAFile(t *testing.T) {
 		t.Errorf("old: %v", err)
 	}
 }
+
+// TestTmpDirRefusesTheHEADOfAGitDirectory checks that the rule keeps
+// an entry of the temporary directory that is the HEAD of a Git directory,
+// which GitRefusal checks as the root of its walk.
+func TestTmpDirRefusesTheHEADOfAGitDirectory(t *testing.T) {
+	r, tmp, _ := tmpSetup(t)
+	// The temporary directory is a Git directory that shares another one.
+	mkfile(t, filepath.Join(tmp, "HEAD"), "ref: refs/heads/main\n")
+	mkfile(t, filepath.Join(tmp, "commondir"), "../other\n")
+
+	e := tmpEntryOf(t, r)
+	var stale []string
+	for _, p := range e.stale {
+		stale = append(stale, filepath.Base(p))
+	}
+	if !slices.Equal(stale, []string{"commondir"}) {
+		t.Errorf("stale = %q", stale)
+	}
+	want := map[string]string{"HEAD": "contains a Git directory at .."}
+	if got := refusedReasons(e); !maps.Equal(got, want) {
+		t.Errorf("refused = %q, want %q", got, want)
+	}
+}

@@ -1289,6 +1289,107 @@ func TestTmpDirApplyRefusesAChangedNameOnDisk(t *testing.T) {
 	checkKept(t, session, map[string]bool{"scratchpad/old": true})
 }
 
+// TestTmpDirKeepsASessionBelowAnUndecodedFolder checks that a process
+// that uses a path whose name lsof could not decode, below a folder
+// that is an ancestor of a session folder in another case,
+// keeps the session at every depth of the folder above the session,
+// and that a folder whose identity cannot be read keeps it
+// when its names match the session's without case.
+func TestTmpDirKeepsASessionBelowAnUndecodedFolder(t *testing.T) {
+	checkSessionBelowUndecodedFolder(t, "t", func(t *testing.T, r *Runner, tmp string) string {
+		real, err := filepath.EvalSymlinks(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return real
+	})
+}
+
+// TestTmpDirKeepsASessionBelowAnUndecodedFolderInTheSecondRoot checks the
+// same in Claude Code's directory, the second directory that the rule reads.
+func TestTmpDirKeepsASessionBelowAnUndecodedFolderInTheSecondRoot(t *testing.T) {
+	checkSessionBelowUndecodedFolder(t, "PRIVATE-TMP", func(t *testing.T, r *Runner, _ string) string {
+		return secondRoot(t, r)
+	})
+}
+
+// aboveInAnotherCase returns the folder two levels above tmp,
+// whose name is that of the test, in upper case.
+func aboveInAnotherCase(tmp string) string {
+	above := filepath.Dir(filepath.Dir(tmp))
+	return filepath.Join(filepath.Dir(above), strings.ToUpper(filepath.Base(above)))
+}
+
+// checkSessionBelowUndecodedFolder runs the cases of
+// TestTmpDirKeepsASessionBelowAnUndecodedFolder in the directory
+// that root returns, with its path resolved.
+// spelled is that directory's name in another case.
+func checkSessionBelowUndecodedFolder(t *testing.T, spelled string, root func(t *testing.T, r *Runner, tmp string) string) {
+	t.Helper()
+	upper := strings.ToUpper(claudeName())
+	for _, tc := range []struct {
+		name   string
+		folder func(tmp string) string
+		fail   bool
+		kept   bool
+	}{
+		{"claude folder", func(tmp string) string { return filepath.Join(tmp, upper) }, false, true},
+		{"project folder", func(tmp string) string { return filepath.Join(tmp, upper, "-P^A") }, false, true},
+		{"root", func(tmp string) string { return filepath.Join(filepath.Dir(tmp), spelled) }, false, true},
+		{"unreadable folder", func(tmp string) string { return filepath.Join(tmp, upper) }, true, true},
+		{"another project", func(tmp string) string { return filepath.Join(tmp, upper, "-other") }, false, false},
+		// The folder named after the test, which holds the directory.
+		{"folder above the root", aboveInAnotherCase, false, true},
+		{"unreadable folder above the root", aboveInAnotherCase, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, tmp, insp := tmpSetup(t)
+			tmp = root(t, &r, tmp)
+			// The project folder's name holds the two characters ^A,
+			// which lsof prints as it prints the byte 0x01.
+			session := filepath.Join(tmp, claudeName(), "-p^A", sessionA)
+			mkfile(t, filepath.Join(session, "tasks", "out.log"), "x")
+			folder := tc.folder(tmp)
+			insp.use(procs.UseUnder, folder)
+			if tc.fail {
+				identityStat = func(p string) (fs.FileInfo, error) {
+					if p == folder {
+						return nil, &fs.PathError{Op: "stat", Path: p, Err: syscall.EIO}
+					}
+					return os.Stat(p)
+				}
+				t.Cleanup(func() { identityStat = os.Stat })
+			}
+			ctx := context.Background()
+
+			listed := r.List(ctx, nil)
+			e := tmpEntryOf(t, r)
+			rel := claudeName() + "/-p^A/" + sessionA
+			got := refusedRels(t, e, tmp)[rel]
+			if !tc.kept {
+				if !slices.Contains(e.stale, session) || got != "" {
+					t.Fatalf("stale = %q, refusal = %q", e.stale, got)
+				}
+				return
+			}
+			want := "in use by tool (PID 42), which uses a path in " + folder + " whose name lsof could not decode"
+			if slices.Contains(e.stale, session) || got != want {
+				t.Errorf("stale = %q, refusal = %q, want %q", e.stale, got, want)
+			}
+			for i := range listed {
+				if listed[i].ID == "tmpdir" {
+					listed[i].stale = []string{session}
+				}
+			}
+			o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+			if got := refusedRels(t, o.Entry, tmp)[rel]; got != want {
+				t.Errorf("refusal when it applies = %q, outcome = %+v", got, o)
+			}
+			checkKept(t, session, map[string]bool{"tasks/out.log": true})
+		})
+	}
+}
+
 func TestTmpDirNamesTheRightLocationWhenTmpDirIsInsideTheSecondRoot(t *testing.T) {
 	r, _, _ := tmpSetup(t)
 	// Claude Code's directory holds $TMPDIR, as /tmp holds /tmp/user/<uid>
@@ -1325,4 +1426,57 @@ func TestTmpDirNamesTheRightLocationWhenTmpDirIsInsideTheSecondRoot(t *testing.T
 		t.Errorf("outcome = %+v", o)
 	}
 	checkKept(t, second, map[string]bool{"user/T/old-file": false, claudeName() + "/-p/" + sessionA: false})
+}
+
+// TestTmpDirKeepsEntriesBelowAnUndecodedFolderThroughASymlinkRoot checks,
+// for each directory that the rule reads, that a process that uses a path
+// whose name lsof could not decode, below a symlink that names the
+// directory, spelled in another case, keeps the entries of the directory.
+func TestTmpDirKeepsEntriesBelowAnUndecodedFolderThroughASymlinkRoot(t *testing.T) {
+	for _, second := range []bool{false, true} {
+		t.Run(map[bool]string{false: "temporary directory", true: "second directory"}[second], func(t *testing.T) {
+			r, tmp, insp := tmpSetup(t)
+			if !caseInsensitive(t, r.Home) {
+				t.Skip("the file system is case-sensitive")
+			}
+			var dir, entry, rel string
+			if second {
+				dir = secondRoot(t, &r)
+				rel = claudeName() + "/-p^A/" + sessionA
+			} else {
+				var err error
+				if dir, err = filepath.EvalSymlinks(tmp); err != nil {
+					t.Fatal(err)
+				}
+				r.TmpDir = filepath.Join(r.Home, "tmp-link")
+				if err := os.Symlink(dir, r.TmpDir); err != nil {
+					t.Fatal(err)
+				}
+				rel = "old^A"
+			}
+			entry = filepath.Join(dir, filepath.FromSlash(rel))
+			mkfile(t, filepath.Join(entry, "file"), "x")
+			// lsof prints the path through the symlink, in upper case.
+			folder := filepath.Join(r.Home, "TMP-LINK")
+			insp.use(procs.UseUnder, folder)
+			ctx := context.Background()
+
+			listed := r.List(ctx, nil)
+			e := tmpEntryOf(t, r)
+			want := "in use by tool (PID 42), which uses a path in " + folder + " whose name lsof could not decode"
+			if got := refusedRels(t, e, dir)[rel]; slices.Contains(e.stale, entry) || got != want {
+				t.Errorf("stale = %q, refusal = %q, want %q", e.stale, got, want)
+			}
+			for i := range listed {
+				if listed[i].ID == "tmpdir" {
+					listed[i].stale = []string{entry}
+				}
+			}
+			o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+			if got := refusedRels(t, o.Entry, dir)[rel]; got != want {
+				t.Errorf("refusal when it applies = %q, outcome = %+v", got, o)
+			}
+			checkKept(t, entry, map[string]bool{"file": true})
+		})
+	}
 }

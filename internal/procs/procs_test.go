@@ -96,13 +96,87 @@ func TestReason(t *testing.T) {
 
 func TestArgPaths(t *testing.T) {
 	words := []string{"python", "-m", "app", ".venv/bin/gunicorn", "--config=/etc/app.conf", "/opt/x/../y", "--venv=env/bin", "plain=word"}
-	want := []string{"/srv/app/.venv/bin/gunicorn", "/etc/app.conf", "/opt/y", "/srv/app/env/bin"}
-	if got := argPaths(words, "/srv/app"); !reflect.DeepEqual(got, want) {
+	want := []File{{UseArgs, "/srv/app/.venv/bin/gunicorn"}, {UseArgs, "/etc/app.conf"}, {UseArgs, "/opt/y"}, {UseArgs, "/srv/app/env/bin"}}
+	if got := argPaths(words, workDir{path: "/srv/app"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("with cwd: %q", got)
 	}
-	want = []string{"/etc/app.conf", "/opt/y"}
-	if got := argPaths(words, ""); !reflect.DeepEqual(got, want) {
+	want = []File{{UseArgs, "/etc/app.conf"}, {UseArgs, "/opt/y"}}
+	if got := argPaths(words, workDir{}); !reflect.DeepEqual(got, want) {
 		t.Errorf("without cwd: %q", got)
+	}
+	// The working directory is /srv/jobs and two components below it
+	// whose names are not known.
+	words = []string{"../../shared/bin/x", "./../../../etc/y", "../z/w", "sub/file", "../", "sub/../../../etc/y", "--x=sub/../../z/w"}
+	want = []File{{UseArgs, "/srv/jobs/shared/bin/x"}, {UseArgs, "/srv/etc/y"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseArgs, "/srv/jobs/etc/y"}, {UseUnder, "/srv/jobs"}}
+	if got := argPaths(words, workDir{path: "/srv/jobs", unknown: 2}); !reflect.DeepEqual(got, want) {
+		t.Errorf("with unknown components: %q", got)
+	}
+}
+
+// TestLsofRelativeArgsBelowAnAmbiguousCwd checks that a relative path
+// on the command line of a process whose working directory lsof printed
+// with a form that does not decode exactly still names a cache,
+// when its .. components lead back to a folder that decodes,
+// and that one that stays below the ambiguous name counts as a use
+// of every path under the folder that decodes.
+func TestLsofRelativeArgsBelowAnAmbiguousCwd(t *testing.T) {
+	for _, tc := range []struct {
+		cwd   string
+		exact bool
+	}{
+		{`/srv/jobs/odd^A`, false},
+		{`/srv/jobs/odd^?`, false},
+		{`/srv/jobs/odd\xzz`, false},
+		{`/srv/jobs/odd\x4`, false},
+		{`/srv/jobs/odd\`, false},
+		{`/srv/jobs/odd\x01`, true},
+	} {
+		t.Run(tc.cwd, func(t *testing.T) {
+			lsof := "p900\ncpython\nLmattt\nfcwd\nn" + tc.cwd + "\n"
+			ps := "  900 mattt python ../../shared/.venv/bin/python run/job.py\n"
+			s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+			venv := "/srv/shared/.venv"
+			other := "/srv/other/.venv"
+			beside := "/srv/jobs/cache"
+			got := s.Find([]string{venv, other, beside})
+			if ms := got[venv]; len(ms) != 1 || ms[0].PID != 900 || ms[0].Use != UseArgs {
+				t.Errorf("venv named through ..: %+v", got[venv])
+			}
+			if ms := got[other]; len(ms) != 0 {
+				t.Errorf("cache that no path names: %+v", ms)
+			}
+			// run/job.py could be below any folder in /srv/jobs.
+			if ms := got[beside]; len(ms) != 0 == tc.exact {
+				t.Errorf("cache beside the working directory: %+v", ms)
+			}
+		})
+	}
+	// The ambiguous name is a folder above the working directory.
+	lsof := "p900\ncpython\nLmattt\nfcwd\nn/srv/jobs/a^Ab/run\n"
+	ps := "  900 mattt python ../../../shared/.venv/bin/python\n"
+	s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+	if ms := s.Find([]string{"/srv/shared/.venv"})["/srv/shared/.venv"]; len(ms) != 1 || ms[0].Use != UseArgs {
+		t.Errorf("venv named through .. from two ambiguous components: %+v", ms)
+	}
+}
+
+// TestLsofRelativeArgsWithDotDotAfterAName checks that a relative path
+// whose .. components come after a name, such as sub/../../..,
+// names a cache from a working directory that lsof printed
+// with a form that does not decode exactly, in each form of a word
+// on the command line: a bare path, --flag=path, and NAME=path.
+func TestLsofRelativeArgsWithDotDotAfterAName(t *testing.T) {
+	const rel = "sub/../../../shared/.venv/bin/python"
+	for _, word := range []string{rel, "--exec=" + rel, "PYTHON=" + rel, "./x/./../" + rel} {
+		t.Run(word, func(t *testing.T) {
+			lsof := "p900\ncpython\nLmattt\nfcwd\nn/srv/jobs/odd^A\n"
+			ps := "  900 mattt python " + word + "\n"
+			s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+			venv := "/srv/shared/.venv"
+			if ms := s.Find([]string{venv})[venv]; len(ms) != 1 || ms[0].PID != 900 || ms[0].Use != UseArgs {
+				t.Errorf("venv: %+v", ms)
+			}
+		})
 	}
 }
 
@@ -265,13 +339,16 @@ func TestReadProcFS(t *testing.T) {
 }
 
 // TestSystem starts a process that works in a directory
+// whose path is not ASCII, in the C locale,
 // and checks that the system inspector finds it.
 func TestSystem(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no inspector for " + runtime.GOOS)
 	}
-	dir := filepath.Join(t.TempDir(), ".venv")
-	if err := os.Mkdir(dir, 0o755); err != nil {
+	// In the C locale, lsof escapes the bytes of é.
+	t.Setenv("LC_ALL", "C")
+	dir := filepath.Join(t.TempDir(), "café", ".venv")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sleep", "30")
@@ -299,5 +376,97 @@ func TestSystem(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("sleep (PID %d) not found: %+v", cmd.Process.Pid, ms)
+	}
+}
+
+func TestDecodeLsofName(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		exact    bool
+	}{
+		{`/code/plain`, "/code/plain", true},
+		{`/code/caf\xc3\xa9/.venv`, "/code/café/.venv", true},
+		{`/code/\xC3\xA9`, "/code/é", true},
+		{`/code/back\\slash`, `/code/back\slash`, true},
+		{`/code/lit\\x41`, `/code/lit\x41`, true},
+		{`/code/a\bb\fc\nd\re\tf`, "/code/a\bb\fc\nd\re\tf", true},
+		{`/code/del\x7f`, "/code/del\x7f", true},
+		{`/code/sp ace`, "/code/sp ace", true},
+		// A ^ that starts no control form is itself.
+		{`/code/a^b/c^`, "/code/a^b/c^", true},
+		// ^A could be 0x01 or the two characters, so only the folder counts.
+		{`/code/web/ctl^Ax/file`, "/code/web", false},
+		{`/code/web/del^?x`, "/code/web", false},
+		{`/^[x/file`, "/", false},
+		// A backslash that starts no known form.
+		{`/code/web/bad\q/file`, "/code/web", false},
+		{`/code/web/short\x4`, "/code/web", false},
+		{`/code/web/hex\xzz`, "/code/web", false},
+		{`/code/web/end\`, "/code/web", false},
+	} {
+		got, exact := decodeLsofName(tc.in)
+		if got != tc.want || exact != tc.exact {
+			t.Errorf("decodeLsofName(%q) = %q, %v; want %q, %v", tc.in, got, exact, tc.want, tc.exact)
+		}
+	}
+}
+
+// lsofEscaped is lsof -F pcLfn output in the C locale, as lsof 4.91 on macOS
+// prints it, for a process whose name and open cache path are not ASCII,
+// and one whose open file has a name with a ^ form.
+const lsofEscaped = `p700
+cn\xc3\xb6de
+Lmattt
+fcwd
+n/code/caf\xc3\xa9
+f12
+n/code/caf\xc3\xa9/node_modules/esbuild/bin/esbuild
+p800
+cpython
+Lmattt
+fcwd
+n/srv/odd^Adir/sub
+f3
+n/srv/app/.venv/lib/x^[y.so (deleted)
+`
+
+func TestLsofEscapes(t *testing.T) {
+	s := mergePS(parseLsof(strings.NewReader(lsofEscaped)), strings.NewReader(""), 0)
+	want := []Process{
+		{PID: 700, Name: "nöde", User: "mattt", Files: []File{
+			{UseCwd, "/code/café"},
+			{UseOpen, "/code/café/node_modules/esbuild/bin/esbuild"},
+		}},
+		{PID: 800, Name: "python", User: "mattt", Files: []File{
+			{UseUnder, "/srv"},
+			{UseUnder, "/srv/app/.venv/lib"},
+		}},
+	}
+	if !reflect.DeepEqual(s.Processes, want) {
+		t.Fatalf("processes:\n%+v\nwant\n%+v", s.Processes, want)
+	}
+
+	nm := "/code/café/node_modules"
+	venv := "/srv/app/.venv"
+	other := "/srv/other/.venv"
+	unrelated := "/home/u/.venv"
+	got := s.Find([]string{nm, venv, other, unrelated})
+	if ms := got[nm]; len(ms) != 1 || ms[0].PID != 700 || ms[0].Use != UseOpen {
+		t.Errorf("non-ASCII cache: %+v", ms)
+	}
+	// The process uses something under /srv whose name is ambiguous,
+	// so every cache under /srv is in use.
+	if ms := got[venv]; len(ms) != 1 || ms[0].PID != 800 || ms[0].Use != UseUnder {
+		t.Errorf("venv: %+v", ms)
+	}
+	if ms := got[other]; len(ms) != 1 || ms[0].PID != 800 || ms[0].Use != UseUnder {
+		t.Errorf("other cache under the folder: %+v", ms)
+	}
+	if ms := got[unrelated]; len(ms) != 0 {
+		t.Errorf("cache outside the folder: %+v", ms)
+	}
+	want800 := "in use by python (PID 800), which uses a path in /srv whose name lsof could not decode"
+	if r := Reason(venv, got[venv]); r != want800 {
+		t.Errorf("reason = %q, want %q", r, want800)
 	}
 }
