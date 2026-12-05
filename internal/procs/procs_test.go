@@ -106,8 +106,8 @@ func TestArgPaths(t *testing.T) {
 	}
 	// The working directory is /srv/jobs and two components below it
 	// whose names are not known.
-	words = []string{"../../shared/bin/x", "./../../../etc/y", "../z/w", "sub/file", "../"}
-	want = []File{{UseArgs, "/srv/jobs/shared/bin/x"}, {UseArgs, "/srv/etc/y"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}}
+	words = []string{"../../shared/bin/x", "./../../../etc/y", "../z/w", "sub/file", "../", "sub/../../../etc/y", "--x=sub/../../z/w"}
+	want = []File{{UseArgs, "/srv/jobs/shared/bin/x"}, {UseArgs, "/srv/etc/y"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseArgs, "/srv/jobs/etc/y"}, {UseUnder, "/srv/jobs"}}
 	if got := argPaths(words, workDir{path: "/srv/jobs", unknown: 2}); !reflect.DeepEqual(got, want) {
 		t.Errorf("with unknown components: %q", got)
 	}
@@ -157,6 +157,26 @@ func TestLsofRelativeArgsBelowAnAmbiguousCwd(t *testing.T) {
 	s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
 	if ms := s.Find([]string{"/srv/shared/.venv"})["/srv/shared/.venv"]; len(ms) != 1 || ms[0].Use != UseArgs {
 		t.Errorf("venv named through .. from two ambiguous components: %+v", ms)
+	}
+}
+
+// TestLsofRelativeArgsWithDotDotAfterAName checks that a relative path
+// whose .. components come after a name, such as sub/../../..,
+// names a cache from a working directory that lsof printed
+// with a form that does not decode exactly, in each form of a word
+// on the command line: a bare path, --flag=path, and NAME=path.
+func TestLsofRelativeArgsWithDotDotAfterAName(t *testing.T) {
+	const rel = "sub/../../../shared/.venv/bin/python"
+	for _, word := range []string{rel, "--exec=" + rel, "PYTHON=" + rel, "./x/./../" + rel} {
+		t.Run(word, func(t *testing.T) {
+			lsof := "p900\ncpython\nLmattt\nfcwd\nn/srv/jobs/odd^A\n"
+			ps := "  900 mattt python " + word + "\n"
+			s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+			venv := "/srv/shared/.venv"
+			if ms := s.Find([]string{venv})[venv]; len(ms) != 1 || ms[0].PID != 900 || ms[0].Use != UseArgs {
+				t.Errorf("venv: %+v", ms)
+			}
+		})
 	}
 }
 

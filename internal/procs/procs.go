@@ -235,8 +235,10 @@ func (d workDir) join(rel string) File {
 	if d.unknown == 0 {
 		return File{Use: UseArgs, Path: filepath.Join(d.path, rel)}
 	}
+	// Clean rel first, as filepath.Join does, so that every .. that
+	// a name cancels, as in sub/../.., is gone and the rest lead it.
 	path, unknown := d.path, d.unknown
-	for c := range strings.SplitSeq(rel, "/") {
+	for c := range strings.SplitSeq(filepath.Clean(rel), "/") {
 		switch {
 		case c == "" || c == ".":
 		case c == ".." && unknown > 0:
