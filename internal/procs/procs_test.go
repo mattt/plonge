@@ -338,10 +338,10 @@ func TestDecodeLsofName(t *testing.T) {
 }
 
 // lsofEscaped is lsof -F pcLfn output in the C locale, as lsof 4.91 on macOS
-// prints it, for a process with a cache whose path is not ASCII open,
+// prints it, for a process whose name and open cache path are not ASCII,
 // and one whose open file has a name with a ^ form.
 const lsofEscaped = `p700
-cnode
+cn\xc3\xb6de
 Lmattt
 fcwd
 n/code/caf\xc3\xa9
@@ -359,7 +359,7 @@ n/srv/app/.venv/lib/x^[y.so (deleted)
 func TestLsofEscapes(t *testing.T) {
 	s := mergePS(parseLsof(strings.NewReader(lsofEscaped)), strings.NewReader(""), 0)
 	want := []Process{
-		{PID: 700, Name: "node", User: "mattt", Files: []File{
+		{PID: 700, Name: "nöde", User: "mattt", Files: []File{
 			{UseCwd, "/code/café"},
 			{UseOpen, "/code/café/node_modules/esbuild/bin/esbuild"},
 		}},

@@ -148,9 +148,9 @@ func parseLsof(r io.Reader) []*lsofProcess {
 		}
 		switch tag {
 		case 'c':
-			cur.Name = val
+			cur.Name = lsofText(val)
 		case 'L':
-			cur.User = val
+			cur.User = lsofText(val)
 		case 'f':
 			fd = val
 		case 'n':
@@ -240,6 +240,16 @@ func decodeLsofName(s string) (name string, exact bool) {
 		}
 	}
 	return string(b), true
+}
+
+// lsofText decodes a command or login name that lsof printed
+// in the C locale, such as sl\xc3\xa9 for slé,
+// and returns it as printed when it cannot decode it exactly.
+func lsofText(s string) string {
+	if name, exact := decodeLsofName(s); exact {
+		return name
+	}
+	return s
 }
 
 // lsofFolder returns the folder that holds the partly decoded path b,
