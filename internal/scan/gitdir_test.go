@@ -224,3 +224,115 @@ func TestGitRefusalLookupFails(t *testing.T) {
 		})
 	}
 }
+
+// TestGitRefusalOfAGitEntry checks that GitRefusal refuses a walk root
+// that is itself a .git entry of any type or the HEAD of a Git directory,
+// as the tmpdir rule passes single entries of the temporary directory,
+// with the names that Git uses and, through a lookup without case,
+// with names that differ from them only in case.
+func TestGitRefusalOfAGitEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name, entry string
+		make        func(t *testing.T, path string)
+		want        string
+	}{
+		{".git file", ".git", writeFile("gitdir: /elsewhere\n"), "contains a Git repository at .."},
+		{".git symlink", ".git", symlinkTo("/elsewhere"), "contains a Git repository at .."},
+		{".git directory", ".git", mkdir, "contains a Git repository at .."},
+		{"HEAD beside commondir", "HEAD", headBeside("commondir"), "contains a Git directory at .."},
+		{"HEAD beside objects and refs", "HEAD", headBeside("objects", "refs"), "contains a Git directory at .."},
+		{".GIT file", ".GIT", writeFile("gitdir: /elsewhere\n"), "contains a Git repository at .."},
+		{".Git symlink", ".Git", symlinkTo("/elsewhere"), "contains a Git repository at .."},
+		{".GIT directory", ".GIT", mkdir, "contains a Git repository at .."},
+		{"head beside commondir", "head", headBeside("commondir"), "contains a Git directory at .."},
+		// A HEAD that is not in a Git directory, and a folder beside
+		// a Git repository's .git, as a cache in a work tree is.
+		{"HEAD alone", "HEAD", headBeside(), ""},
+		{"folder in a work tree", "node_modules", inWorkTree, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.entry)
+			tc.make(t, path)
+			lookUpWithoutCase(t)
+			if got := GitRefusal(path); got != tc.want {
+				t.Errorf("GitRefusal(%s) = %q, want %q", tc.entry, got, tc.want)
+			}
+			if _, reasons := GuardedSizes([]string{path}, []bool{true}, nil); reasons[0] != tc.want {
+				t.Errorf("GuardedSizes reason = %q, want %q", reasons[0], tc.want)
+			}
+		})
+	}
+}
+
+// TestGitRefusalOfAGitEntryLookupFails checks that a failed lookup
+// in the folder that holds the walk root refuses the root.
+func TestGitRefusalOfAGitEntryLookupFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache")
+	mkdir(t, path)
+	for _, name := range []string{".git", "HEAD"} {
+		t.Run(name, func(t *testing.T) {
+			saved := gitLstat
+			gitLstat = func(dir, n string) (fs.FileInfo, error) {
+				if n == name && dir == filepath.Dir(path) {
+					return nil, &fs.PathError{Op: "lstat", Path: filepath.Join(dir, n), Err: syscall.EIO}
+				}
+				return saved(dir, n)
+			}
+			t.Cleanup(func() { gitLstat = saved })
+			if got := GitRefusal(path); !strings.HasPrefix(got, "cannot check for Git repositories: cannot check "+name+":") {
+				t.Errorf("refusal = %q", got)
+			}
+		})
+	}
+}
+
+func writeFile(body string) func(*testing.T, string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func symlinkTo(target string) func(*testing.T, string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mkdir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// headBeside returns a func that makes a HEAD file at path,
+// with a folder for each name in beside next to it.
+func headBeside(beside ...string) func(*testing.T, string) {
+	return func(t *testing.T, path string) {
+		t.Helper()
+		writeFile("ref: refs/heads/main\n")(t, path)
+		for _, name := range beside {
+			mkdir(t, filepath.Join(filepath.Dir(path), name))
+		}
+	}
+}
+
+// inWorkTree makes a folder at path beside a .git directory
+// of a repository with a HEAD.
+func inWorkTree(t *testing.T, path string) {
+	t.Helper()
+	git := filepath.Join(filepath.Dir(path), ".git")
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.MkdirAll(filepath.Join(git, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("ref: refs/heads/main\n")(t, filepath.Join(git, "HEAD"))
+	mkdir(t, path)
+}

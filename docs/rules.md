@@ -563,6 +563,10 @@ Plonge looks up `.git` and `HEAD` in each folder by name,
 so the volume's own name matching decides, as it does for Git:
 on a case-insensitive volume, such as the default on macOS,
 a `.GIT` folder or a `head` file counts.
+When the path that Plonge checks is itself such an entry,
+as an entry of the temporary directory can be,
+Plonge looks up `.git` and `HEAD` in the folder that holds it
+and refuses the path when the lookup finds it, by device and inode.
 Plonge also refuses the cache when it cannot look up `.git` or `HEAD`
 in a folder, or one of the other names beside a `HEAD`,
 for a reason other than a missing entry,

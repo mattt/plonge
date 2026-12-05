@@ -158,7 +158,8 @@ func matchInside(dir string, elems []string) (string, error) {
 // a Git directory at any depth, which is HEAD beside objects and refs
 // or beside a commondir or gitdir entry, as sharesGitDir describes,
 // or a directory that it cannot read, which could hide either.
-// It finds .git and HEAD by lookup in each folder, as gitReason describes.
+// It finds .git and HEAD by lookup in each folder, as gitReason describes,
+// and refuses dir when dir is itself such an entry, as rootGitReason describes.
 // With a layout, it does not refuse the repositories that SwiftPM manages:
 // a .git directory directly in a checkout, a Git directory directly
 // in repositories, and, for a submodule in a checkout, a .git file
@@ -180,6 +181,12 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 			}
 			return nil
 		}
+		if guard && path == dir {
+			if r := rootGitReason(dir, d, layout, &repos); r != "" {
+				reason = r
+				return fs.SkipAll
+			}
+		}
 		if len(keep) > 0 && path != dir && filepath.Dir(path) == filepath.Clean(dir) && slices.Contains(keep, d.Name()) {
 			if d.IsDir() {
 				return fs.SkipDir
@@ -192,7 +199,7 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 			if path == dir {
 				kept = keptNames(dir, keep)
 			}
-			if r := gitReason(dir, path, kept, layout, &repos); r != "" {
+			if r := gitReason(dir, path, kept, nil, layout, &repos); r != "" {
 				reason = r
 				return fs.SkipAll
 			}
@@ -294,8 +301,10 @@ func statSize(d fs.DirEntry) (fileSize, bool) {
 // on a case-insensitive volume, a folder named .GIT is a .git folder,
 // and a file named head is a HEAD file, as Git reads them.
 // It does not look up the names in keep.
+// When counts is not nil, a .git or HEAD that the lookup finds
+// counts only when counts reports true for its status.
 // It adds to repos the repositories that it lets through for layout.
-func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]managedRepo) string {
+func gitReason(dir, path string, keep []string, counts func(fs.FileInfo) bool, layout *packageLayout, repos *[]managedRepo) string {
 	lstat := func(name string) (fs.FileInfo, error) { return gitLstat(path, name) }
 	if !slices.Contains(keep, ".git") {
 		info, err := lstat(".git")
@@ -303,6 +312,8 @@ func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]
 		case errors.Is(err, fs.ErrNotExist):
 		case err != nil:
 			return "cannot check for Git repositories: cannot check .git: " + err.Error()
+		case counts != nil && !counts(info):
+			// The caller does not count this entry; look for HEAD.
 		// A .git file or symlink can point at a repository outside the cache.
 		case info.IsDir() && layout.isCheckout(path):
 			*repos = append(*repos, managedRepo{path: path, kind: checkoutRepo})
@@ -325,7 +336,7 @@ func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]
 	if err != nil {
 		return "cannot check for Git repositories: cannot check HEAD: " + err.Error()
 	}
-	if head.IsDir() {
+	if head.IsDir() || counts != nil && !counts(head) {
 		return ""
 	}
 	shares, full, err := gitDirLayout(lstat)
@@ -356,6 +367,26 @@ func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]
 		return repoReason(dir, path, "a Git directory")
 	}
 	return ""
+}
+
+// rootGitReason returns why dir, the root of a walk whose entry is d,
+// is itself a Git entry that gitReason refuses in the folder that holds dir:
+// that folder's .git entry of any type, or a HEAD that is not a directory
+// in a Git directory. It looks up .git and HEAD in that folder
+// and compares what it finds with dir by device and inode,
+// so that the file system's own name matching decides,
+// as gitReason describes; a name such as .GIT or head counts.
+// It refuses dir when it cannot read dir's status or a lookup fails.
+func rootGitReason(dir string, d fs.DirEntry, layout *packageLayout, repos *[]managedRepo) string {
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return ""
+	}
+	info, err := d.Info()
+	if err != nil {
+		return "cannot check for Git repositories: " + err.Error()
+	}
+	return gitReason(dir, parent, nil, func(found fs.FileInfo) bool { return os.SameFile(found, info) }, layout, repos)
 }
 
 // keptNames returns the names in keep that an entry in dir has exactly.
