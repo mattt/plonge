@@ -598,11 +598,11 @@ func (root *tmpRoot) under(p string) bool {
 // and its components below root match rel without case,
 // the entry counts as in use, because the folder could be the entry.
 // A process with a File of UseUnder uses every path below its folder,
-// so when that folder is at or below a spelling of root
-// but above the entry's depth, the entry is in use
+// so when that folder is above the entry's depth, the entry is in use
 // when the folder is the entry's ancestor at the folder's depth,
 // by identity or, when an identity cannot be read,
-// by components that match without case.
+// by components that match without case. Such a folder can be
+// at or below a spelling of root, or above one.
 func (r Runner) inUse(snap *procs.Snapshot, root *tmpRoot, rel, path string, id fileID) string {
 	spellings := root.spellings(rel, path)
 	want := strings.Split(rel, "/")
@@ -632,21 +632,37 @@ func (r Runner) inUse(snap *procs.Snapshot, root *tmpRoot, rel, path string, id 
 	}
 	for _, u := range root.underFolders(snap) {
 		for _, h := range root.heads() {
-			parts, ok := foldBelow(u, h)
-			if !ok || len(parts) >= len(want) {
+			// at spells the entry below u, ancestor is the folder that u
+			// must be for at to name the entry, and match is whether
+			// their names match without case.
+			var at, ancestor string
+			var match bool
+			if parts, ok := foldBelow(u, h); ok {
+				if len(parts) >= len(want) {
+					continue
+				}
+				at = filepath.Join(append([]string{u}, want[len(parts):]...)...)
+				ancestor = filepath.Join(append([]string{root.path}, want[:len(parts)]...)...)
+				match = foldEqual(parts, want[:len(parts)])
+			} else if up, ok := foldBelow(h, u); ok {
+				at = filepath.Join(append(append([]string{u}, up...), want...)...)
+				ancestor = h
+				for range up {
+					ancestor = filepath.Dir(ancestor)
+				}
+				match = true
+			} else {
 				continue
 			}
-			at := filepath.Join(append([]string{u}, want[len(parts):]...)...)
 			if slices.Contains(spellings, at) {
 				continue
 			}
-			ancestor := filepath.Join(append([]string{root.path}, want[:len(parts)]...)...)
 			got, err := root.identityAt(u)
 			var anc fileID
 			if err == nil {
 				anc, err = root.identityAt(ancestor)
 			}
-			if err == nil && got == anc || err != nil && foldEqual(parts, want[:len(parts)]) {
+			if err == nil && got == anc || err != nil && match {
 				spellings = append(spellings, at)
 			}
 		}
@@ -676,8 +692,11 @@ func (root *tmpRoot) usedPaths(snap *procs.Snapshot) []string {
 			if root.under(p) && !slices.Contains(root.used, p) {
 				root.used = append(root.used, p)
 			}
-			if f.Use == procs.UseUnder && !slices.Contains(root.unders, p) &&
-				slices.ContainsFunc(root.heads(), func(h string) bool { _, ok := foldBelow(p, h); return ok }) {
+			if f.Use == procs.UseUnder && !slices.Contains(root.unders, p) && slices.ContainsFunc(root.heads(), func(h string) bool {
+				_, below := foldBelow(p, h)
+				_, above := foldBelow(h, p)
+				return below || above
+			}) {
 				root.unders = append(root.unders, p)
 			}
 		}
@@ -686,7 +705,7 @@ func (root *tmpRoot) usedPaths(snap *procs.Snapshot) []string {
 }
 
 // underFolders returns the folders of the Files with UseUnder in snap
-// that are at or below a head of root, as foldBelow compares them.
+// that are at, below, or above a head of root, as foldBelow compares them.
 func (root *tmpRoot) underFolders(snap *procs.Snapshot) []string {
 	root.usedPaths(snap)
 	return root.unders

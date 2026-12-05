@@ -1313,6 +1313,13 @@ func TestTmpDirKeepsASessionBelowAnUndecodedFolderInTheSecondRoot(t *testing.T) 
 	})
 }
 
+// aboveInAnotherCase returns the folder two levels above tmp,
+// whose name is that of the test, in upper case.
+func aboveInAnotherCase(tmp string) string {
+	above := filepath.Dir(filepath.Dir(tmp))
+	return filepath.Join(filepath.Dir(above), strings.ToUpper(filepath.Base(above)))
+}
+
 // checkSessionBelowUndecodedFolder runs the cases of
 // TestTmpDirKeepsASessionBelowAnUndecodedFolder in the directory
 // that root returns, with its path resolved.
@@ -1331,6 +1338,9 @@ func checkSessionBelowUndecodedFolder(t *testing.T, spelled string, root func(t 
 		{"root", func(tmp string) string { return filepath.Join(filepath.Dir(tmp), spelled) }, false, true},
 		{"unreadable folder", func(tmp string) string { return filepath.Join(tmp, upper) }, true, true},
 		{"another project", func(tmp string) string { return filepath.Join(tmp, upper, "-other") }, false, false},
+		// The folder named after the test, which holds the directory.
+		{"folder above the root", aboveInAnotherCase, false, true},
+		{"unreadable folder above the root", aboveInAnotherCase, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, tmp, insp := tmpSetup(t)
