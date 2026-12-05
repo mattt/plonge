@@ -1163,6 +1163,10 @@ so a Git repository inside it does not refuse the rule.
 A kept entry also does not count as the path's own `.git` or `HEAD`,
 even when Git reads it under that name, as it reads `head` as `HEAD`
 on a case-insensitive volume.
+The exception is a kept file with more than one hard link,
+or a kept entry with the device and inode of an entry that Plonge deletes,
+because Git could read that other entry;
+then the kept entry counts and Plonge refuses the path.
 A name keeps only the entry with its exact spelling,
 so `keep_names = ["HEAD"]` does not keep an entry named `head`.
 A name matches only directly in the path:
