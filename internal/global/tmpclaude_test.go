@@ -1296,6 +1296,29 @@ func TestTmpDirApplyRefusesAChangedNameOnDisk(t *testing.T) {
 // and that a folder whose identity cannot be read keeps it
 // when its names match the session's without case.
 func TestTmpDirKeepsASessionBelowAnUndecodedFolder(t *testing.T) {
+	checkSessionBelowUndecodedFolder(t, "t", func(t *testing.T, r *Runner, tmp string) string {
+		real, err := filepath.EvalSymlinks(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return real
+	})
+}
+
+// TestTmpDirKeepsASessionBelowAnUndecodedFolderInTheSecondRoot checks the
+// same in Claude Code's directory, the second directory that the rule reads.
+func TestTmpDirKeepsASessionBelowAnUndecodedFolderInTheSecondRoot(t *testing.T) {
+	checkSessionBelowUndecodedFolder(t, "PRIVATE-TMP", func(t *testing.T, r *Runner, _ string) string {
+		return secondRoot(t, r)
+	})
+}
+
+// checkSessionBelowUndecodedFolder runs the cases of
+// TestTmpDirKeepsASessionBelowAnUndecodedFolder in the directory
+// that root returns, with its path resolved.
+// spelled is that directory's name in another case.
+func checkSessionBelowUndecodedFolder(t *testing.T, spelled string, root func(t *testing.T, r *Runner, tmp string) string) {
+	t.Helper()
 	upper := strings.ToUpper(claudeName())
 	for _, tc := range []struct {
 		name   string
@@ -1305,16 +1328,13 @@ func TestTmpDirKeepsASessionBelowAnUndecodedFolder(t *testing.T) {
 	}{
 		{"claude folder", func(tmp string) string { return filepath.Join(tmp, upper) }, false, true},
 		{"project folder", func(tmp string) string { return filepath.Join(tmp, upper, "-P^A") }, false, true},
-		{"root", func(tmp string) string { return filepath.Join(filepath.Dir(tmp), "t") }, false, true},
+		{"root", func(tmp string) string { return filepath.Join(filepath.Dir(tmp), spelled) }, false, true},
 		{"unreadable folder", func(tmp string) string { return filepath.Join(tmp, upper) }, true, true},
 		{"another project", func(tmp string) string { return filepath.Join(tmp, upper, "-other") }, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, tmp, insp := tmpSetup(t)
-			tmp, err := filepath.EvalSymlinks(tmp)
-			if err != nil {
-				t.Fatal(err)
-			}
+			tmp = root(t, &r, tmp)
 			// The project folder's name holds the two characters ^A,
 			// which lsof prints as it prints the byte 0x01.
 			session := filepath.Join(tmp, claudeName(), "-p^A", sessionA)
