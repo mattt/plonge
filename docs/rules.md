@@ -1453,7 +1453,9 @@ A process with the `under` use of a folder uses every path below it,
 so when that folder is above the entry's depth,
 even above the directory,
 the check compares it with the entry's folder at the same depth
-by device and inode, or by names without case when it cannot read them.
+by the device and inode of the folders that they name through symlinks,
+such as a symlink that names the directory,
+or by names without case when it cannot read them.
 The rule goes into `claude-<uid>` only by its name on disk,
 so the paths that it checks spell that folder as the file system does.
 When `$CLAUDE_CODE_TMPDIR` is not set,

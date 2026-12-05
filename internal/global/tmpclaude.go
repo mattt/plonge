@@ -457,11 +457,13 @@ type tmpRoot struct {
 	// claude is Claude Code's directory as claudeLocation found it,
 	// for the temporary directory, which checks it again before removal.
 	claude claudeLoc
-	// snap, used, unders, and ids cache what inUse finds in a snapshot.
-	snap   *procs.Snapshot
-	used   []string
-	unders []string
-	ids    map[string]fileID
+	// snap, used, unders, ids, and targets cache what inUse finds
+	// in a snapshot.
+	snap    *procs.Snapshot
+	used    []string
+	unders  []string
+	ids     map[string]fileID
+	targets map[string]fileID
 }
 
 // tmpLocation is a directory that the rule keeps apart from a root.
@@ -600,7 +602,8 @@ func (root *tmpRoot) under(p string) bool {
 // A process with a File of UseUnder uses every path below its folder,
 // so when that folder is above the entry's depth, the entry is in use
 // when the folder is the entry's ancestor at the folder's depth,
-// by identity or, when an identity cannot be read,
+// by the identity of the folders that they name through symlinks,
+// as a symlink that names root does, or, when an identity cannot be read,
 // by components that match without case. Such a folder can be
 // at or below a spelling of root, or above one.
 func (r Runner) inUse(snap *procs.Snapshot, root *tmpRoot, rel, path string, id fileID) string {
@@ -657,10 +660,12 @@ func (r Runner) inUse(snap *procs.Snapshot, root *tmpRoot, rel, path string, id 
 			if slices.Contains(spellings, at) {
 				continue
 			}
-			got, err := root.identityAt(u)
+			// Compare the folders that u and ancestor name,
+			// because either can be a symlink, such as one that names root.
+			got, err := root.targetAt(u)
 			var anc fileID
 			if err == nil {
-				anc, err = root.identityAt(ancestor)
+				anc, err = root.targetAt(ancestor)
 			}
 			if err == nil && got == anc || err != nil && match {
 				spellings = append(spellings, at)
@@ -682,7 +687,8 @@ func (root *tmpRoot) usedPaths(snap *procs.Snapshot) []string {
 	if root.snap == snap {
 		return root.used
 	}
-	root.snap, root.used, root.unders, root.ids = snap, nil, nil, map[string]fileID{}
+	root.snap, root.used, root.unders = snap, nil, nil
+	root.ids, root.targets = map[string]fileID{}, map[string]fileID{}
 	for _, proc := range snap.Processes {
 		for _, f := range proc.Files {
 			if !filepath.IsAbs(f.Path) {
@@ -753,6 +759,28 @@ func (root *tmpRoot) identityAt(p string) (fileID, error) {
 		return fileID{}, errors.New("cannot read the identity of " + p)
 	}
 	root.ids[p] = id
+	return id, nil
+}
+
+// identityStat reads the status of the file that a path names
+// for targetAt. A test replaces it to make a lookup fail.
+var identityStat = os.Stat
+
+// targetAt returns the identity of the file that p names,
+// following a symlink, once per snapshot.
+func (root *tmpRoot) targetAt(p string) (fileID, error) {
+	if id, ok := root.targets[p]; ok {
+		return id, nil
+	}
+	info, err := identityStat(p)
+	if err != nil {
+		return fileID{}, err
+	}
+	id, ok := identity(info)
+	if !ok {
+		return fileID{}, errors.New("cannot read the identity of " + p)
+	}
+	root.targets[p] = id
 	return id, nil
 }
 
