@@ -243,6 +243,12 @@ which is also how a name with the two characters `^A` reads,
 so Plonge cannot tell which one the name holds.
 For such a name, `use` is `under`, and `path` is the deepest folder that
 Plonge can decode; every cache at, above, or below that folder counts as in use.
+When such a name is in the process's working directory,
+Plonge still joins a relative path on its command line
+whose `..` components lead back to the folder that it can decode,
+such as `../../shared/.venv/bin/python` from `/srv/jobs/odd^A`;
+a relative path that stays below the name that it cannot decode
+has the `under` use of that folder.
 
 If Plonge cannot list the processes,
 because `lsof` or `ps` is missing, fails, or takes more than 30 seconds,

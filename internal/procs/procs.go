@@ -188,6 +188,14 @@ func resolved(path string) string {
 	return path
 }
 
+// workDir is a process's working directory: path, and below it
+// unknown components whose names the inspector could not read.
+// Its path is "" when the working directory is not known.
+type workDir struct {
+	path    string
+	unknown int
+}
+
 // argPaths returns the paths that the words of a command line name.
 // A word counts when it is an absolute path, or a relative path with a slash,
 // which is joined to cwd; with no cwd, a relative path does not count.
@@ -195,8 +203,12 @@ func resolved(path string) string {
 // and the whole word counts only when it is an absolute path.
 // Paths are not resolved, because a symlink such as bin/python
 // leads out of the directory that it names.
-func argPaths(words []string, cwd string) []string {
-	var out []string
+// A relative path that leads back out of cwd's unknown components
+// with .. is joined to cwd's path; one that ends below them
+// gives a File with UseUnder and the deepest folder that it knows,
+// because the path that it names could be anywhere below that folder.
+func argPaths(words []string, cwd workDir) []File {
+	var out []File
 	for _, w := range words {
 		forms := []string{w}
 		if _, after, ok := strings.Cut(w, "="); ok {
@@ -208,13 +220,38 @@ func argPaths(words []string, cwd string) []string {
 		for _, f := range forms {
 			switch {
 			case filepath.IsAbs(f):
-				out = append(out, filepath.Clean(f))
-			case strings.Contains(f, "/") && cwd != "":
-				out = append(out, filepath.Join(cwd, f))
+				out = append(out, File{Use: UseArgs, Path: filepath.Clean(f)})
+			case strings.Contains(f, "/") && cwd.path != "":
+				out = append(out, cwd.join(f))
 			}
 		}
 	}
 	return out
+}
+
+// join returns the File that the relative path rel in d names.
+func (d workDir) join(rel string) File {
+	if d.unknown == 0 {
+		return File{Use: UseArgs, Path: filepath.Join(d.path, rel)}
+	}
+	path, unknown := d.path, d.unknown
+	for c := range strings.SplitSeq(rel, "/") {
+		switch {
+		case c == "" || c == ".":
+		case c == ".." && unknown > 0:
+			unknown--
+		case c == "..":
+			path = filepath.Dir(path)
+		case unknown > 0:
+			return File{Use: UseUnder, Path: path}
+		default:
+			path = filepath.Join(path, c)
+		}
+	}
+	if unknown > 0 {
+		return File{Use: UseUnder, Path: path}
+	}
+	return File{Use: UseArgs, Path: path}
 }
 
 // trimDeleted removes the " (deleted)" that Linux and lsof add

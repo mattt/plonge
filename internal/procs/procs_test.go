@@ -96,13 +96,67 @@ func TestReason(t *testing.T) {
 
 func TestArgPaths(t *testing.T) {
 	words := []string{"python", "-m", "app", ".venv/bin/gunicorn", "--config=/etc/app.conf", "/opt/x/../y", "--venv=env/bin", "plain=word"}
-	want := []string{"/srv/app/.venv/bin/gunicorn", "/etc/app.conf", "/opt/y", "/srv/app/env/bin"}
-	if got := argPaths(words, "/srv/app"); !reflect.DeepEqual(got, want) {
+	want := []File{{UseArgs, "/srv/app/.venv/bin/gunicorn"}, {UseArgs, "/etc/app.conf"}, {UseArgs, "/opt/y"}, {UseArgs, "/srv/app/env/bin"}}
+	if got := argPaths(words, workDir{path: "/srv/app"}); !reflect.DeepEqual(got, want) {
 		t.Errorf("with cwd: %q", got)
 	}
-	want = []string{"/etc/app.conf", "/opt/y"}
-	if got := argPaths(words, ""); !reflect.DeepEqual(got, want) {
+	want = []File{{UseArgs, "/etc/app.conf"}, {UseArgs, "/opt/y"}}
+	if got := argPaths(words, workDir{}); !reflect.DeepEqual(got, want) {
 		t.Errorf("without cwd: %q", got)
+	}
+	// The working directory is /srv/jobs and two components below it
+	// whose names are not known.
+	words = []string{"../../shared/bin/x", "./../../../etc/y", "../z/w", "sub/file", "../"}
+	want = []File{{UseArgs, "/srv/jobs/shared/bin/x"}, {UseArgs, "/srv/etc/y"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}, {UseUnder, "/srv/jobs"}}
+	if got := argPaths(words, workDir{path: "/srv/jobs", unknown: 2}); !reflect.DeepEqual(got, want) {
+		t.Errorf("with unknown components: %q", got)
+	}
+}
+
+// TestLsofRelativeArgsBelowAnAmbiguousCwd checks that a relative path
+// on the command line of a process whose working directory lsof printed
+// with a form that does not decode exactly still names a cache,
+// when its .. components lead back to a folder that decodes,
+// and that one that stays below the ambiguous name counts as a use
+// of every path under the folder that decodes.
+func TestLsofRelativeArgsBelowAnAmbiguousCwd(t *testing.T) {
+	for _, tc := range []struct {
+		cwd   string
+		exact bool
+	}{
+		{`/srv/jobs/odd^A`, false},
+		{`/srv/jobs/odd^?`, false},
+		{`/srv/jobs/odd\xzz`, false},
+		{`/srv/jobs/odd\x4`, false},
+		{`/srv/jobs/odd\`, false},
+		{`/srv/jobs/odd\x01`, true},
+	} {
+		t.Run(tc.cwd, func(t *testing.T) {
+			lsof := "p900\ncpython\nLmattt\nfcwd\nn" + tc.cwd + "\n"
+			ps := "  900 mattt python ../../shared/.venv/bin/python run/job.py\n"
+			s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+			venv := "/srv/shared/.venv"
+			other := "/srv/other/.venv"
+			beside := "/srv/jobs/cache"
+			got := s.Find([]string{venv, other, beside})
+			if ms := got[venv]; len(ms) != 1 || ms[0].PID != 900 || ms[0].Use != UseArgs {
+				t.Errorf("venv named through ..: %+v", got[venv])
+			}
+			if ms := got[other]; len(ms) != 0 {
+				t.Errorf("cache that no path names: %+v", ms)
+			}
+			// run/job.py could be below any folder in /srv/jobs.
+			if ms := got[beside]; len(ms) != 0 == tc.exact {
+				t.Errorf("cache beside the working directory: %+v", ms)
+			}
+		})
+	}
+	// The ambiguous name is a folder above the working directory.
+	lsof := "p900\ncpython\nLmattt\nfcwd\nn/srv/jobs/a^Ab/run\n"
+	ps := "  900 mattt python ../../../shared/.venv/bin/python\n"
+	s := mergePS(parseLsof(strings.NewReader(lsof)), strings.NewReader(ps), 0)
+	if ms := s.Find([]string{"/srv/shared/.venv"})["/srv/shared/.venv"]; len(ms) != 1 || ms[0].Use != UseArgs {
+		t.Errorf("venv named through .. from two ambiguous components: %+v", ms)
 	}
 }
 

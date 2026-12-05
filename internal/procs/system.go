@@ -110,7 +110,7 @@ func runLsofPS(ctx context.Context, self int) (*Snapshot, error) {
 // lsofProcess is a process that lsof listed, with its working directory.
 type lsofProcess struct {
 	Process
-	cwd string
+	cwd workDir
 }
 
 // parseLsof reads the output of lsof -F pcLfn in the C locale.
@@ -119,6 +119,8 @@ type lsofProcess struct {
 // Every other descriptor with an absolute name is an open file.
 // A name that decodeLsofName cannot decode exactly becomes
 // a File with UseUnder and the deepest folder that it can decode.
+// For the working directory, it also keeps the number of components
+// below that folder, so that argPaths can follow .. out of them.
 func parseLsof(r io.Reader) []*lsofProcess {
 	var procs []*lsofProcess
 	var cur *lsofProcess
@@ -157,13 +159,14 @@ func parseLsof(r io.Reader) []*lsofProcess {
 			if !filepath.IsAbs(val) {
 				continue
 			}
-			name, exact := decodeLsofName(trimDeleted(val))
+			name, exact, rest := decodeLsof(trimDeleted(val))
 			use := UseOpen
 			switch fd {
 			case "cwd":
 				use = UseCwd
-				if exact {
-					cur.cwd = name
+				cur.cwd = workDir{path: name}
+				if !exact {
+					cur.cwd.unknown = components(rest)
 				}
 			case "rtd":
 				use = UseRoot
@@ -198,18 +201,41 @@ func parseLsof(r io.Reader) []*lsofProcess {
 // Then name is the deepest folder whose path decodes exactly,
 // so that the caller can count every path under it as in use.
 func decodeLsofName(s string) (name string, exact bool) {
+	name, exact, _ = decodeLsof(s)
+	return name, exact
+}
+
+// decodeLsof decodes s as decodeLsofName does.
+// When it cannot decode s exactly, rest is the text of s,
+// as lsof printed it, below the folder that it returns.
+// lsof prints each / as itself, so rest has the components
+// that the folder lacks.
+func decodeLsof(s string) (name string, exact bool, rest string) {
 	b := make([]byte, 0, len(s))
+	// slash is the index in s of the last /, and folder
+	// is the length of b before it.
+	slash, folder := -1, 0
+	partial := func() (string, bool, string) {
+		if folder == 0 {
+			return "/", false, s[slash+1:]
+		}
+		return string(b[:folder]), false, s[slash+1:]
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '^' && i+1 < len(s) && (s[i+1] == '?' || s[i+1] >= '@' && s[i+1] <= '_'):
-			return lsofFolder(b), false
+			return partial()
+		case c == '/':
+			slash, folder = i, len(b)
+			b = append(b, c)
+			continue
 		case c != '\\':
 			b = append(b, c)
 			continue
 		}
 		if i+1 >= len(s) {
-			return lsofFolder(b), false
+			return partial()
 		}
 		i++
 		switch s[i] {
@@ -227,19 +253,19 @@ func decodeLsofName(s string) (name string, exact bool) {
 			b = append(b, '\t')
 		case 'x':
 			if i+2 >= len(s) {
-				return lsofFolder(b), false
+				return partial()
 			}
 			n, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
 			if err != nil {
-				return lsofFolder(b), false
+				return partial()
 			}
 			b = append(b, byte(n))
 			i += 2
 		default:
-			return lsofFolder(b), false
+			return partial()
 		}
 	}
-	return string(b), true
+	return string(b), true, ""
 }
 
 // lsofText decodes a command or login name that lsof printed
@@ -252,13 +278,16 @@ func lsofText(s string) string {
 	return s
 }
 
-// lsofFolder returns the folder that holds the partly decoded path b,
-// or / when b is in the root folder.
-func lsofFolder(b []byte) string {
-	if i := bytes.LastIndexByte(b, '/'); i > 0 {
-		return string(b[:i])
+// components returns the number of path components in rest,
+// and at least 1, because rest holds the component that did not decode.
+func components(rest string) int {
+	n := 0
+	for c := range strings.SplitSeq(rest, "/") {
+		if c != "" {
+			n++
+		}
 	}
-	return "/"
+	return max(n, 1)
 }
 
 // mergePS adds the command lines from ps -o pid=,user=,args= to procs.
@@ -287,9 +316,7 @@ func mergePS(procs []*lsofProcess, r io.Reader, self int) *Snapshot {
 			byPID[pid] = p
 			procs = append(procs, p)
 		}
-		for _, path := range argPaths(f[2:], p.cwd) {
-			p.Files = append(p.Files, File{Use: UseArgs, Path: path})
-		}
+		p.Files = append(p.Files, argPaths(f[2:], p.cwd)...)
 	}
 	s := &Snapshot{}
 	for _, p := range procs {
@@ -349,9 +376,7 @@ func readProcFS(root string, self int) (*Snapshot, error) {
 		}
 		if cmdline, err := os.ReadFile(filepath.Join(dir, "cmdline")); err == nil {
 			words := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
-			for _, path := range argPaths(words, cwd) {
-				p.Files = append(p.Files, File{Use: UseArgs, Path: path})
-			}
+			p.Files = append(p.Files, argPaths(words, workDir{path: cwd})...)
 		}
 		s.Processes = append(s.Processes, p)
 	}
