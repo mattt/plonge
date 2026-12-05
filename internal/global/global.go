@@ -128,6 +128,15 @@ type Runner struct {
 	TmpDir string
 	// TmpAge is how long ago an entry in TmpDir must have last changed.
 	TmpAge time.Duration
+	// ClaudeTmpDir is a second directory in which the tmpdir rule reads
+	// only the current user's claude-<uid> folder, or "" for none.
+	// Claude Code keeps that folder in $CLAUDE_CODE_TMPDIR, or in /tmp,
+	// whatever $TMPDIR names.
+	// The rule reads ClaudeTmpDir only when it is not the same directory
+	// as TmpDir, and, when ClaudeTmpTarget is not "",
+	// only when it resolves to ClaudeTmpTarget.
+	ClaudeTmpDir    string
+	ClaudeTmpTarget string
 
 	// inspector lists the running processes for the tmpdir rule;
 	// nil uses procs.System.
@@ -148,7 +157,27 @@ func New(home string, tmpAgeHours float64) Runner {
 	if err != nil {
 		age = DefaultTmpAge
 	}
-	return Runner{Home: home, GOOS: runtime.GOOS, TmpDir: os.TempDir(), TmpAge: age}
+	r := Runner{Home: home, GOOS: runtime.GOOS, TmpDir: os.TempDir(), TmpAge: age}
+	r.ClaudeTmpDir, r.ClaudeTmpTarget = claudeTmp(r.GOOS, os.Getenv("CLAUDE_CODE_TMPDIR"))
+	return r
+}
+
+// claudeTmp returns the directory in which Claude Code keeps
+// its claude-<uid> folder on goos, and the path that it must resolve to,
+// or "" when the rule resolves it as it resolves $TMPDIR.
+// Claude Code uses env, the value of $CLAUDE_CODE_TMPDIR, when it is set,
+// and /tmp otherwise. On macOS, /tmp is a symlink to /private/tmp.
+func claudeTmp(goos, env string) (dir, target string) {
+	if goos != "darwin" && goos != "linux" {
+		return "", ""
+	}
+	if env != "" {
+		return env, ""
+	}
+	if goos == "darwin" {
+		return "/tmp", "/private/tmp"
+	}
+	return "/tmp", "/tmp"
 }
 
 // run runs argv from the home directory and returns its standard output.
