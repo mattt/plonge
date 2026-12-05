@@ -828,3 +828,74 @@ func TestTmpDirApplyRefusesAChangedNameOnDisk(t *testing.T) {
 	}
 	checkKept(t, session, map[string]bool{"scratchpad/old": true})
 }
+
+// TestTmpDirKeepsASessionBelowAnUndecodedFolder checks that a process
+// that uses a path whose name lsof could not decode, below a folder
+// that is an ancestor of a session folder in another case,
+// keeps the session at every depth of the folder above the session,
+// and that a folder whose identity cannot be read keeps it
+// when its names match the session's without case.
+func TestTmpDirKeepsASessionBelowAnUndecodedFolder(t *testing.T) {
+	upper := strings.ToUpper(claudeName())
+	for _, tc := range []struct {
+		name   string
+		folder func(tmp string) string
+		fail   bool
+		kept   bool
+	}{
+		{"claude folder", func(tmp string) string { return filepath.Join(tmp, upper) }, false, true},
+		{"project folder", func(tmp string) string { return filepath.Join(tmp, upper, "-P^A") }, false, true},
+		{"root", func(tmp string) string { return filepath.Join(filepath.Dir(tmp), "t") }, false, true},
+		{"unreadable folder", func(tmp string) string { return filepath.Join(tmp, upper) }, true, true},
+		{"another project", func(tmp string) string { return filepath.Join(tmp, upper, "-other") }, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, tmp, insp := tmpSetup(t)
+			tmp, err := filepath.EvalSymlinks(tmp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The project folder's name holds the two characters ^A,
+			// which lsof prints as it prints the byte 0x01.
+			session := filepath.Join(tmp, claudeName(), "-p^A", sessionA)
+			mkfile(t, filepath.Join(session, "tasks", "out.log"), "x")
+			folder := tc.folder(tmp)
+			insp.use(procs.UseUnder, folder)
+			if tc.fail {
+				identityLstat = func(p string) (fs.FileInfo, error) {
+					if p == folder {
+						return nil, &fs.PathError{Op: "lstat", Path: p, Err: syscall.EIO}
+					}
+					return os.Lstat(p)
+				}
+				t.Cleanup(func() { identityLstat = os.Lstat })
+			}
+			ctx := context.Background()
+
+			listed := r.List(ctx, nil)
+			e := tmpEntryOf(t, r)
+			rel := claudeName() + "/-p^A/" + sessionA
+			got := refusedRels(t, e, tmp)[rel]
+			if !tc.kept {
+				if !slices.Contains(e.stale, session) || got != "" {
+					t.Fatalf("stale = %q, refusal = %q", e.stale, got)
+				}
+				return
+			}
+			want := "in use by tool (PID 42), which uses a path in " + folder + " whose name lsof could not decode"
+			if slices.Contains(e.stale, session) || got != want {
+				t.Errorf("stale = %q, refusal = %q, want %q", e.stale, got, want)
+			}
+			for i := range listed {
+				if listed[i].ID == "tmpdir" {
+					listed[i].stale = []string{session}
+				}
+			}
+			o := tmpOutcome(t, r.Clean(ctx, listed, Options{Apply: true}))
+			if got := refusedRels(t, o.Entry, tmp)[rel]; got != want {
+				t.Errorf("refusal when it applies = %q, outcome = %+v", got, o)
+			}
+			checkKept(t, session, map[string]bool{"tasks/out.log": true})
+		})
+	}
+}
