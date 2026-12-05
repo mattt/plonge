@@ -62,7 +62,8 @@ type Match struct {
 	Name string `json:"name"`
 	User string `json:"user,omitempty"`
 	Use  string `json:"use"`
-	// Path is the path that the process uses, at or below the matched path.
+	// Path is the path that the process uses, at or below the matched path,
+	// or, with UseUnder, a folder that can also be above the matched path.
 	Path string `json:"path"`
 }
 
