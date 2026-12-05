@@ -190,7 +190,7 @@ func walkCache(dir string, keep []string, measure, guard bool, layout *packageLa
 			// The entries in dir that keep names stay, so they are not checked.
 			var kept []string
 			if path == dir {
-				kept = keep
+				kept = keptNames(dir, keep)
 			}
 			if r := gitReason(dir, path, kept, layout, &repos); r != "" {
 				reason = r
@@ -356,6 +356,27 @@ func gitReason(dir, path string, keep []string, layout *packageLayout, repos *[]
 		return repoReason(dir, path, "a Git directory")
 	}
 	return ""
+}
+
+// keptNames returns the names in keep that an entry in dir has exactly.
+// The caller keeps only those entries, so on a case-insensitive volume
+// a head file beside a keep name of HEAD is still checked.
+// When dir cannot be read, it returns none, so that every name is checked.
+func keptNames(dir string, keep []string) []string {
+	if len(keep) == 0 {
+		return nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var kept []string
+	for _, e := range ents {
+		if slices.Contains(keep, e.Name()) {
+			kept = append(kept, e.Name())
+		}
+	}
+	return kept
 }
 
 // gitLstat looks up name in the folder at dir for gitReason.

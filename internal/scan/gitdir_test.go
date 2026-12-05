@@ -144,6 +144,25 @@ func TestGitRefusalCaseInsensitiveVolume(t *testing.T) {
 // lookup, so it runs on every volume.
 func TestGitRefusalUsesLookup(t *testing.T) {
 	cache, worktree := makeCaseVariantRepos(t)
+	lookUpWithoutCase(t)
+	if got := GitRefusal(cache); got != "contains a Git repository at pkg" {
+		t.Errorf("refusal = %q", got)
+	}
+	if _, reasons := GuardedSizes([]string{cache}, []bool{true}, nil); reasons[0] != "contains a Git repository at pkg" {
+		t.Errorf("GuardedSizes reason = %q", reasons[0])
+	}
+	if err := os.RemoveAll(filepath.Join(worktree, ".GIT")); err != nil {
+		t.Fatal(err)
+	}
+	if got := GitRefusal(cache); got != "contains a Git directory at repo.git" {
+		t.Errorf("refusal = %q", got)
+	}
+}
+
+// lookUpWithoutCase replaces gitLstat, for the rest of the test,
+// with a lookup that compares names without case,
+// as a case-insensitive volume does.
+func lookUpWithoutCase(t *testing.T) {
 	saved := gitLstat
 	gitLstat = func(dir, name string) (fs.FileInfo, error) {
 		ents, err := os.ReadDir(dir)
@@ -158,16 +177,23 @@ func TestGitRefusalUsesLookup(t *testing.T) {
 		return nil, &fs.PathError{Op: "lstat", Path: filepath.Join(dir, name), Err: fs.ErrNotExist}
 	}
 	t.Cleanup(func() { gitLstat = saved })
-	if got := GitRefusal(cache); got != "contains a Git repository at pkg" {
-		t.Errorf("refusal = %q", got)
+}
+
+// TestGitRefusalKeepNameCase checks that a keep name of HEAD,
+// which delete_contents leaves only for an entry with that exact name,
+// does not let a Git directory with a head file through.
+func TestGitRefusalKeepNameCase(t *testing.T) {
+	cache := t.TempDir()
+	for _, d := range []string{"objects", "refs"} {
+		if err := os.Mkdir(filepath.Join(cache, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, reasons := GuardedSizes([]string{cache}, []bool{true}, nil); reasons[0] != "contains a Git repository at pkg" {
-		t.Errorf("GuardedSizes reason = %q", reasons[0])
-	}
-	if err := os.RemoveAll(filepath.Join(worktree, ".GIT")); err != nil {
+	if err := os.WriteFile(filepath.Join(cache, "head"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := GitRefusal(cache); got != "contains a Git directory at repo.git" {
+	lookUpWithoutCase(t)
+	if got := GitRefusal(cache, "HEAD"); got != "is a Git directory" {
 		t.Errorf("refusal = %q", got)
 	}
 }
