@@ -402,3 +402,32 @@ func TestGitRefusalKeepsTheEntryThatTheLookupFinds(t *testing.T) {
 		})
 	}
 }
+
+// TestGitRefusalKeptNameThatSharesAMarker checks that a kept entry that
+// has the identity of an entry that the rule deletes, such as HEAD,
+// does not exempt that entry, as a Linux bind mount of HEAD at a kept
+// name, which adds no hard link, could make them.
+func TestGitRefusalKeptNameThatSharesAMarker(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "distinct", true: "shared"}[shared], func(t *testing.T) {
+			cache := t.TempDir()
+			for _, name := range []string{"HEAD", "commondir", "keep"} {
+				writeFile("x\n")(t, filepath.Join(cache, name))
+			}
+			if shared {
+				// Each lookup of HEAD in the cache finds the kept file.
+				saved := gitLstat
+				gitLstat = func(dir, name string) (fs.FileInfo, error) {
+					if dir == cache && name == "HEAD" {
+						name = "keep"
+					}
+					return saved(dir, name)
+				}
+				t.Cleanup(func() { gitLstat = saved })
+			}
+			if got := GitRefusal(cache, "keep"); got != "is a Git directory" {
+				t.Errorf("refusal = %q", got)
+			}
+		})
+	}
+}

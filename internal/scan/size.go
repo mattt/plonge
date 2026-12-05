@@ -418,18 +418,36 @@ func keptNames(dir string, keep []string) []string {
 // in dir found, is the entry of one of the names in kept, which the caller
 // keeps, by device and inode, so that a .git or HEAD that keep_names lists
 // by its own spelling, such as head, does not refuse dir.
-// A file with more than one hard link is not, because another name
+// It is not when another entry in dir, which the caller deletes,
+// has the same device and inode, as a bind mount of HEAD at a kept name
+// could, because the lookup could have found that entry,
+// or when dir cannot be read, or one of its entries looked up.
+// A file with more than one hard link is not either, because another name
 // in dir can be a link to it.
 func keptEntry(dir string, found fs.FileInfo, kept []string) bool {
 	if _, _, linked := allocated(found); linked {
 		return false
 	}
-	for _, name := range kept {
-		if info, err := os.Lstat(filepath.Join(dir, name)); err == nil && os.SameFile(info, found) {
-			return true
+	if !slices.ContainsFunc(kept, func(name string) bool {
+		info, err := gitLstat(dir, name)
+		return err == nil && os.SameFile(info, found)
+	}) {
+		return false
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if slices.Contains(kept, e.Name()) {
+			continue
+		}
+		info, err := gitLstat(dir, e.Name())
+		if err != nil || os.SameFile(info, found) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // gitLstat looks up name in the folder at dir for gitReason.
