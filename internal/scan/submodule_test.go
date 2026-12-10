@@ -64,6 +64,26 @@ func addSubmodules(t *testing.T, p swiftPackage) (swiftPackage, submodules) {
 	return p, s
 }
 
+// useRemoteLibURL pins a new commit of the dependency
+// whose .gitmodules gives lib the remote URL gitmodules,
+// and sets lib's URL in the checkout's configuration to the same URL
+// and lib's origin to origin.
+// Nothing fetches from either URL.
+// It returns the package with the new pin.
+func useRemoteLibURL(t *testing.T, p swiftPackage, gitmodules, origin string) swiftPackage {
+	t.Helper()
+	run(t, p.upstream, "config", "-f", ".gitmodules", "submodule.lib-name.url", gitmodules)
+	run(t, p.upstream, "commit", "-q", "-am", "move lib")
+	p.pinned = gitOut(t, p.upstream, "rev-parse", "HEAD")
+	p.writeResolved(t, p.upstream, p.pinned)
+	run(t, p.mirror, "remote", "update")
+	run(t, p.checkout, "fetch", "-q", "origin")
+	run(t, p.checkout, "checkout", "-q", "--detach", p.pinned)
+	run(t, p.checkout, "config", "submodule.lib-name.url", gitmodules)
+	run(t, filepath.Join(p.checkout, "Vendor", "lib"), "remote", "set-url", "origin", origin)
+	return p
+}
+
 // localCommit makes a commit in the work tree at dir
 // and leaves HEAD at the commit that it had.
 func localCommit(t *testing.T, dir, file string) {
@@ -214,6 +234,20 @@ func TestMeasureSwiftPMSubmodules(t *testing.T) {
 			name: "submodule whose origin is another repository",
 			setup: func(t *testing.T, p swiftPackage, s submodules) {
 				run(t, s.lib, "remote", "set-url", "origin", p.upstream)
+			},
+			reason: lib + "whose origin is not the URL that .gitmodules gives it",
+		},
+		{
+			name: "submodule whose origin and .gitmodules give the same remote URL",
+			setup: func(t *testing.T, p swiftPackage, s submodules) {
+				useRemoteLibURL(t, p, "https://example.com/lib", "https://example.com/lib/")
+			},
+		},
+		{
+			// Unlike a SwiftPM pin, a submodule's URL keeps its .git suffix.
+			name: "submodule whose origin differs from .gitmodules by a .git suffix",
+			setup: func(t *testing.T, p swiftPackage, s submodules) {
+				useRemoteLibURL(t, p, "https://example.com/lib", "https://example.com/lib.git")
 			},
 			reason: lib + "whose origin is not the URL that .gitmodules gives it",
 		},

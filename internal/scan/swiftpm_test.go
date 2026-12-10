@@ -529,6 +529,28 @@ func TestMeasureSwiftPMCheckouts(t *testing.T) {
 			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
 		},
 		{
+			name: "remote pin without .git for an origin with .git",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/dep.git")
+				p.writeResolved(t, "https://example.com/apple/dep", p.pinned)
+			},
+		},
+		{
+			name: "remote pin with .git for an origin without .git",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/dep")
+				p.writeResolved(t, "https://example.com/apple/dep.git", p.pinned)
+			},
+		},
+		{
+			name: "remote pin with .git for an origin at another path",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/other")
+				p.writeResolved(t, "https://example.com/apple/dep.git", p.pinned)
+			},
+			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
+		},
+		{
 			name:   "origin at a separate repository whose path ends in a space",
 			setup:  func(t *testing.T, p swiftPackage) { p.useSpacedOrigin(t) },
 			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
@@ -768,6 +790,9 @@ func TestVerifySwiftPMCheckoutChange(t *testing.T) {
 	}
 }
 
+// TestSameLocation checks sameLocation, for submodules,
+// and samePackageLocation, for SwiftPM pins,
+// which differ only in how they treat a trailing .git on a remote URL.
 func TestSameLocation(t *testing.T) {
 	tmp := t.TempDir()
 	dep := filepath.Join(tmp, "dep")
@@ -787,13 +812,22 @@ func TestSameLocation(t *testing.T) {
 		{dep, dep + "/"},
 		{link, dep},
 	}
-	for _, pair := range same {
-		if !sameLocation(pair[0], pair[1]) {
-			t.Errorf("%q and %q do not match", pair[0], pair[1])
-		}
+	// Only samePackageLocation matches these, as SwiftPM does.
+	suffixed := [][2]string{
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio", "https://github.com/apple/swift-nio.git"},
+		{"https://github.com/apple/swift-nio.git/", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio", "https://github.com/apple/swift-nio.git/"},
+		{"git@github.com:apple/swift-nio.git", "git@github.com:apple/swift-nio"},
 	}
 	different := [][2]string{
-		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-numerics"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio.git.git"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio.GIT"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio/.git"},
+		{"https://github.com/apple/swift-nio.git//", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio//.git", "https://github.com/apple/swift-nio"},
+		{"git@github.com:apple/swift-nio.git", "git@github.com:apple/swift-numerics"},
 		{"https://github.com/apple/swift-nio", "https://github.com/Apple/swift-nio"},
 		{"https://github.com/apple/swift-nio", "https://github.com:443/apple/swift-nio"},
 		{"https://github.com/apple/swift-nio", "git@github.com:apple/swift-nio"},
@@ -811,11 +845,20 @@ func TestSameLocation(t *testing.T) {
 	if a, b := statOrNil(dep), statOrNil(filepath.Join(tmp, "Dep")); a != nil && b != nil && !os.SameFile(a, b) {
 		different = append(different, [2]string{dep, filepath.Join(tmp, "Dep")})
 	}
-	for _, pair := range different {
-		if sameLocation(pair[0], pair[1]) {
-			t.Errorf("%q and %q match", pair[0], pair[1])
+	check := func(name string, match func(string, string) bool, pairs [][2]string, want bool) {
+		t.Helper()
+		for _, pair := range pairs {
+			if got := match(pair[0], pair[1]); got != want {
+				t.Errorf("%s(%q, %q) = %v, want %v", name, pair[0], pair[1], got, want)
+			}
 		}
 	}
+	check("sameLocation", sameLocation, same, true)
+	check("sameLocation", sameLocation, suffixed, false)
+	check("sameLocation", sameLocation, different, false)
+	check("samePackageLocation", samePackageLocation, same, true)
+	check("samePackageLocation", samePackageLocation, suffixed, true)
+	check("samePackageLocation", samePackageLocation, different, false)
 }
 
 func statOrNil(path string) os.FileInfo {

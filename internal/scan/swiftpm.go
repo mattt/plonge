@@ -426,10 +426,10 @@ func tagRefs(g gitFunc) (map[string]string, error) {
 }
 
 // pinned reports whether url names the same package as a pin's location,
-// as sameLocation decides.
+// as samePackageLocation decides.
 func pinned(url string, pins map[string]pin) bool {
 	for _, p := range pins {
-		if sameLocation(url, p.location) {
+		if samePackageLocation(url, p.location) {
 			return true
 		}
 	}
@@ -465,14 +465,15 @@ func isRemoteURL(s string) bool {
 	return colon > 0 && (slash < 0 || colon < slash)
 }
 
-// sameLocation reports whether a clone's origin URL is a pin's location.
+// sameLocation reports whether a clone's origin URL is the location
+// that Git clones it from, such as a submodule's URL in .gitmodules.
 // Two absolute paths must resolve, through symlinks, to the same directory.
 // Two remote URLs must be equal, except for one trailing slash on either.
 // Any other pair fails, including a relative path,
 // whose directory depends on where Git runs.
-// Any other difference, such as case, white space, or a .git suffix,
-// can name a different repository, so plonge refuses the clone
-// rather than delete it.
+// Any other difference, such as case, port, scheme, white space,
+// or a .git suffix, can name a different repository,
+// so plonge refuses the clone rather than delete it.
 func sameLocation(url, location string) bool {
 	if filepath.IsAbs(url) && filepath.IsAbs(location) {
 		a, err := filepath.EvalSymlinks(url)
@@ -494,6 +495,31 @@ func sameLocation(url, location string) bool {
 		return false
 	}
 	return strings.TrimSuffix(url, "/") == strings.TrimSuffix(location, "/")
+}
+
+// samePackageLocation reports whether a SwiftPM bare clone's origin URL
+// is a pin's location in Package.resolved.
+// It follows the rules of sameLocation, except that two remote URLs
+// must be equal after one trailing slash and then one trailing .git
+// are removed from each.
+// SwiftPM removes a .git suffix from a URL's last path component
+// when it computes the package identity and the name and hash
+// of the folder in repositories, so it reuses one bare clone
+// for a URL with the suffix and the same URL without it.
+// Git makes no such rule, so submodules use sameLocation.
+// A local path keeps its suffix, because dep and dep.git
+// are different directories.
+func samePackageLocation(url, location string) bool {
+	if isRemoteURL(url) && isRemoteURL(location) {
+		return trimPackageURL(url) == trimPackageURL(location)
+	}
+	return sameLocation(url, location)
+}
+
+// trimPackageURL removes one trailing slash and then one trailing .git
+// from a remote URL.
+func trimPackageURL(url string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(url, "/"), ".git")
 }
 
 // checkCheckout returns why the checkout at dir has work that
