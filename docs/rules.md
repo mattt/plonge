@@ -605,7 +605,8 @@ Plonge does not refuse these repositories when SwiftPM can make them again:
   can match byte for byte after removal of one trailing slash from each.
   For remote URLs and scp-style addresses in ASCII, including percent escapes,
   one spelling can also add a lowercase `.git` suffix to the repository name.
-  The path must keep a nonempty repository name with no `.git` suffix in any case.
+  After percent-decoding, the remaining repository name must be nonempty,
+  contain only ASCII characters, and have no `.git` suffix in any case.
   The rest of the address must match byte for byte, including the host, port,
   query, and fragment, with one optional trailing slash on each path.
   The `.git` alias requires the same SwiftPM canonical URL and the folder

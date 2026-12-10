@@ -844,8 +844,6 @@ func TestSameLocation(t *testing.T) {
 		{"https://github.com/apple/swift-nio", "https://github.com/apple/swift-nio//"},
 		{dep, dep + ".git"},
 		{dep, "file://" + dep},
-		{"file://" + dep, "file://" + dep + ".git"},
-		{"FILE://" + dep, "FILE://" + dep + ".git"},
 		{dep, filepath.Join(tmp, "missing")},
 		{dep, dep + " "},
 		{"dep", "dep"},
@@ -874,7 +872,8 @@ func TestSameLocation(t *testing.T) {
 
 func TestSwiftPMRepositoryAlias(t *testing.T) {
 	// The folder names for example.com, h, and the scp-style address
-	// come from resolving these locations with SwiftPM 6.2.
+	// include examples from SwiftPM 6.2. For file URLs, use a host and
+	// the folder the alias check would compute if it allowed file URLs.
 	tests := []struct {
 		origin, location, folder string
 		match                    bool
@@ -887,13 +886,17 @@ func TestSwiftPMRepositoryAlias(t *testing.T) {
 		{"https://h:8443/team/Dep.git?ref=main", "https://h:8443/team/Dep?ref=main", "Dep?ref=main-a44546d8", true},
 		{"https://h:8443/team/Dep?ref=main", "https://h:8443/team/Dep.git?ref=main", "Dep.git?ref=main-a44546d8", true},
 		{"https://h:8443/team/Dep2.git?ref=main", "https://h:8443/team/Dep2?ref=main", "Dep2?ref=main-e7456977", true},
-		{"https://h/team/Gr%C3%BCn.git", "https://h/team/Gr%C3%BCn", "Gr%C3%BCn-a9bc962e", true},
+		{"https://h/team/d%65p.git", "https://h/team/d%65p", "d%65p-a44546d8", true},
 		{"https://h:8443/team/Dep.git?ref=main", "https://h:8443/team/Dep?ref=other", "Dep?ref=other-a44546d8", false},
 		{"https://h:8443/team/Dep.git?ref=main", "https://h/team/Dep?ref=main", "Dep?ref=main-a44546d8", false},
 		{"https://h/team/Dep?ref=main.git", "https://h/team/Dep?ref=main", "Dep?ref=main-a44546d8", false},
 		{"https://h/team/repo/.git", "https://h/team/repo//", "repo-b91f08d9", false},
 		{"https://h/team/dep.GIT.git", "https://h/team/dep.GIT", "dep.GIT-a44546d8", false},
 		{"https://h/team/dep%2Egit.git", "https://h/team/dep%2Egit", "dep%2Egit-a44546d8", false},
+		{"https://h/team/x%D8%80", "https://h/team/x%D8%80.git", "x%D8%80-dbee52e6", false},
+		{"https://h/team/Gr%C3%BCn.git", "https://h/team/Gr%C3%BCn", "Gr%C3%BCn-a9bc962e", false},
+		{"file://localhost/tmp/dep", "file://localhost/tmp/dep.git", "dep-e5bc7638", false},
+		{"FILE://localhost/tmp/dep", "FILE://localhost/tmp/dep.git", "dep-e5bc7638", false},
 		{"https://example.com/apple/dep.git", "https://example.com/apple/dep", "other-2e061950", false},
 	}
 	for _, tt := range tests {

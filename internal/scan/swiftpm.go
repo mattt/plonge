@@ -505,11 +505,12 @@ func sameLocation(url, location string) bool {
 // samePackageLocation applies sameLocation to a SwiftPM bare clone's origin
 // and a pin's location. It also accepts a single lowercase .git suffix on
 // a nonempty repository name in an ASCII remote URL or scp-style address.
-// The name that remains must have no .git suffix in any case. The addresses
-// must otherwise match, including any port, query, and fragment, with one
-// optional trailing slash on each path. File:// URLs and local paths keep their
-// suffixes. An alias must have the same SwiftPM canonical URL and the clone
-// must be in the folder SwiftPM computes from the pin.
+// After percent-decoding, the name that remains must contain only ASCII and
+// have no .git suffix in any case. The addresses must otherwise match,
+// including any port, query, and fragment, with one optional trailing slash
+// on each path. File:// URLs and local paths keep their suffixes. An alias
+// must have the same SwiftPM canonical URL and the clone must be in the
+// folder SwiftPM computes from the pin.
 func samePackageLocation(origin, location, folder string) bool {
 	if sameLocation(origin, location) {
 		return true
@@ -550,8 +551,8 @@ func splitPackageURL(s string) (base, tail string) {
 	return strings.TrimSuffix(s, "/"), tail
 }
 
-// isPackageRepositoryURL checks that the shorter spelling still ends in a
-// repository name, with no .git suffix in any case.
+// isPackageRepositoryURL checks that the shorter spelling ends in a remote
+// repository name that decodes to ASCII, with no .git suffix in any case.
 func isPackageRepositoryURL(s string) bool {
 	var repoPath string
 	if scheme := schemeURL.FindString(s); scheme != "" {
@@ -573,6 +574,11 @@ func isPackageRepositoryURL(s string) bool {
 	}
 	name := repoPath[strings.LastIndexByte(repoPath, '/')+1:]
 	name = unescapePackageComponent(name)
+	// Swift checks suffixes at grapheme boundaries. A non-ASCII character
+	// can join the period in .git and prevent SwiftPM from stripping it.
+	if strings.IndexFunc(name, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+		return false
+	}
 	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/") &&
 		!strings.HasSuffix(strings.ToLower(name), ".git")
 }
