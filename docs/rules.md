@@ -602,8 +602,17 @@ Plonge does not refuse these repositories when SwiftPM can make them again:
   have no linked worktrees, and have one remote, `origin`,
   set up as a mirror of a `location` that a pin in `Package.resolved` names.
   Two URLs with a scheme or an scp-style host, such as `git@host:path`,
-  must be equal byte for byte, except for one trailing slash;
-  two absolute paths must resolve, through symlinks, to the same directory.
+  can match byte for byte after removal of one trailing slash from each.
+  For remote URLs and scp-style addresses in ASCII, including percent escapes,
+  one spelling can also add a lowercase `.git` suffix to the repository name.
+  After percent-decoding, the remaining repository name must be nonempty,
+  contain only ASCII characters, and have no `.git` suffix in any case.
+  The rest of the address must match byte for byte, including the host, port,
+  query, and fragment, with one optional trailing slash on each path.
+  The `.git` alias requires the same SwiftPM canonical URL and the folder
+  name and hash that SwiftPM computes from the pin's location.
+  A `file://` URL keeps its `.git` suffix.
+  Two absolute paths must resolve, through symlinks, to the same directory.
   Plonge refuses a relative path in either one.
   No commit may be held only by its reflogs.
 - A checkout directly in `checkouts` must have a `.git` directory,

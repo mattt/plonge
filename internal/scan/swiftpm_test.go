@@ -181,10 +181,11 @@ func TestMeasureSwiftPMCheckouts(t *testing.T) {
 	const projectPins = "App.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 	const workspacePins = "App.xcworkspace/xcshareddata/swiftpm/Package.resolved"
 	tests := []struct {
-		name   string
-		cache  string // the cache name; .build when empty
-		setup  func(t *testing.T, p swiftPackage)
-		reason string // "" when the cache is allowed
+		name         string
+		cache        string // the cache name; .build when empty
+		mirrorFolder string // the SwiftPM folder for tests of the .git alias
+		setup        func(t *testing.T, p swiftPackage)
+		reason       string // "" when the cache is allowed
 	}{
 		{name: "clean pinned checkout"},
 		{
@@ -529,6 +530,38 @@ func TestMeasureSwiftPMCheckouts(t *testing.T) {
 			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
 		},
 		{
+			name:         "remote pin without .git for an origin with .git",
+			mirrorFolder: "dep-2e061950", // SwiftPM 6.2 uses this folder for both spellings.
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/dep.git")
+				p.writeResolved(t, "https://example.com/apple/dep", p.pinned)
+			},
+		},
+		{
+			name:         "remote pin with .git for an origin without .git",
+			mirrorFolder: "dep-2e061950",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/dep")
+				p.writeResolved(t, "https://example.com/apple/dep.git", p.pinned)
+			},
+		},
+		{
+			name: "remote pin without .git for an origin with .git in the wrong folder",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/dep.git")
+				p.writeResolved(t, "https://example.com/apple/dep", p.pinned)
+			},
+			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
+		},
+		{
+			name: "remote pin with .git for an origin at another path",
+			setup: func(t *testing.T, p swiftPackage) {
+				run(t, p.mirror, "config", "remote.origin.url", "https://example.com/apple/other")
+				p.writeResolved(t, "https://example.com/apple/dep.git", p.pinned)
+			},
+			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
+		},
+		{
 			name:   "origin at a separate repository whose path ends in a space",
 			setup:  func(t *testing.T, p swiftPackage) { p.useSpacedOrigin(t) },
 			reason: "contains a Git directory at repositories/dep-95d00fdd whose origin no pin in Package.resolved names",
@@ -633,6 +666,14 @@ func TestMeasureSwiftPMCheckouts(t *testing.T) {
 			p := newSwiftPackage(t, cache, packages)
 			if tt.setup != nil {
 				tt.setup(t, p)
+			}
+			if tt.mirrorFolder != "" {
+				mirror := filepath.Join(filepath.Dir(p.mirror), tt.mirrorFolder)
+				if err := os.Rename(p.mirror, mirror); err != nil {
+					t.Fatal(err)
+				}
+				run(t, p.checkout, "config", "remote.origin.url", mirror)
+				write(t, filepath.Join(p.checkout, ".git", "objects", "info", "alternates"), filepath.Join(mirror, "objects")+"\n")
 			}
 			c, reason := measureOne(t, p.root)
 			if !strings.HasPrefix(reason, tt.reason) || (tt.reason == "") != (reason == "") {
@@ -768,6 +809,8 @@ func TestVerifySwiftPMCheckoutChange(t *testing.T) {
 	}
 }
 
+// TestSameLocation checks the strict location rules used for submodules
+// and for SwiftPM pins without a .git alias.
 func TestSameLocation(t *testing.T) {
 	tmp := t.TempDir()
 	dep := filepath.Join(tmp, "dep")
@@ -787,13 +830,14 @@ func TestSameLocation(t *testing.T) {
 		{dep, dep + "/"},
 		{link, dep},
 	}
-	for _, pair := range same {
-		if !sameLocation(pair[0], pair[1]) {
-			t.Errorf("%q and %q do not match", pair[0], pair[1])
-		}
-	}
 	different := [][2]string{
-		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-numerics"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio.git.git"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio.GIT"},
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio/.git"},
+		{"https://github.com/apple/swift-nio.git//", "https://github.com/apple/swift-nio"},
+		{"https://github.com/apple/swift-nio//.git", "https://github.com/apple/swift-nio"},
+		{"git@github.com:apple/swift-nio.git", "git@github.com:apple/swift-numerics"},
 		{"https://github.com/apple/swift-nio", "https://github.com/Apple/swift-nio"},
 		{"https://github.com/apple/swift-nio", "https://github.com:443/apple/swift-nio"},
 		{"https://github.com/apple/swift-nio", "git@github.com:apple/swift-nio"},
@@ -811,9 +855,56 @@ func TestSameLocation(t *testing.T) {
 	if a, b := statOrNil(dep), statOrNil(filepath.Join(tmp, "Dep")); a != nil && b != nil && !os.SameFile(a, b) {
 		different = append(different, [2]string{dep, filepath.Join(tmp, "Dep")})
 	}
-	for _, pair := range different {
-		if sameLocation(pair[0], pair[1]) {
-			t.Errorf("%q and %q match", pair[0], pair[1])
+	check := func(name string, match func(string, string) bool, pairs [][2]string, want bool) {
+		t.Helper()
+		for _, pair := range pairs {
+			if got := match(pair[0], pair[1]); got != want {
+				t.Errorf("%s(%q, %q) = %v, want %v", name, pair[0], pair[1], got, want)
+			}
+		}
+	}
+	check("sameLocation", sameLocation, same, true)
+	check("sameLocation", sameLocation, different, false)
+	strictPackageMatch := func(origin, location string) bool { return samePackageLocation(origin, location, "") }
+	check("samePackageLocation", strictPackageMatch, same, true)
+	check("samePackageLocation", strictPackageMatch, different, false)
+}
+
+func TestSwiftPMRepositoryAlias(t *testing.T) {
+	// The folder names for example.com, h, and the scp-style address
+	// include examples from SwiftPM 6.2. For file URLs, use a host and
+	// the folder the alias check would compute if it allowed file URLs.
+	tests := []struct {
+		origin, location, folder string
+		match                    bool
+	}{
+		{"https://github.com/apple/swift-nio.git", "https://github.com/apple/swift-nio", "swift-nio-a9bb6d62", true},
+		{"https://github.com/apple/swift-nio", "https://github.com/apple/swift-nio.git", "swift-nio-a9bb6d62", true},
+		{"https://github.com/apple/swift-nio.git/", "https://github.com/apple/swift-nio", "swift-nio-a9bb6d62", true},
+		{"https://github.com/apple/swift-nio", "https://github.com/apple/swift-nio.git/", "swift-nio-a9bb6d62", true},
+		{"git@github.com:apple/swift-nio.git", "git@github.com:apple/swift-nio", "swift-nio-2f52f4f4", true},
+		{"https://h:8443/team/Dep.git?ref=main", "https://h:8443/team/Dep?ref=main", "Dep?ref=main-a44546d8", true},
+		{"https://h:8443/team/Dep?ref=main", "https://h:8443/team/Dep.git?ref=main", "Dep.git?ref=main-a44546d8", true},
+		{"https://h:8443/team/Dep2.git?ref=main", "https://h:8443/team/Dep2?ref=main", "Dep2?ref=main-e7456977", true},
+		{"https://h/team/d%65p.git", "https://h/team/d%65p", "d%65p-a44546d8", true},
+		{"https://h:8443/team/Dep.git?ref=main", "https://h:8443/team/Dep?ref=other", "Dep?ref=other-a44546d8", false},
+		{"https://h:8443/team/Dep.git?ref=main", "https://h/team/Dep?ref=main", "Dep?ref=main-a44546d8", false},
+		{"https://h/team/Dep?ref=main.git", "https://h/team/Dep?ref=main", "Dep?ref=main-a44546d8", false},
+		{"https://h/team/repo/.git", "https://h/team/repo//", "repo-b91f08d9", false},
+		{"https://h/team/dep.GIT.git", "https://h/team/dep.GIT", "dep.GIT-a44546d8", false},
+		{"https://h/team/dep%2Egit.git", "https://h/team/dep%2Egit", "dep%2Egit-a44546d8", false},
+		{"https://h/team/x%D8%80", "https://h/team/x%D8%80.git", "x%D8%80-dbee52e6", false},
+		{"https://h/team/Gr%C3%BCn.git", "https://h/team/Gr%C3%BCn", "Gr%C3%BCn-a9bc962e", false},
+		{"file://localhost/tmp/dep", "file://localhost/tmp/dep.git", "dep-e5bc7638", false},
+		{"FILE://localhost/tmp/dep", "FILE://localhost/tmp/dep.git", "dep-e5bc7638", false},
+		{"https://example.com/apple/dep.git", "https://example.com/apple/dep", "other-2e061950", false},
+	}
+	for _, tt := range tests {
+		if sameLocation(tt.origin, tt.location) {
+			t.Errorf("sameLocation(%q, %q) accepted a different location", tt.origin, tt.location)
+		}
+		if got := samePackageLocation(tt.origin, tt.location, tt.folder); got != tt.match {
+			t.Errorf("samePackageLocation(%q, %q, %q) = %v, want %v", tt.origin, tt.location, tt.folder, got, tt.match)
 		}
 	}
 }
