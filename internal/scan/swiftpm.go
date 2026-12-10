@@ -2,13 +2,18 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // packageLayout says where a cache holds the Git repositories
@@ -362,7 +367,7 @@ func checkMirror(ctx context.Context, gitDir string, pins map[string]pin) (mirro
 	if err != nil {
 		return fail(err)
 	}
-	if pins != nil && !pinned(url, pins) {
+	if pins != nil && !pinned(url, filepath.Base(gitDir), pins) {
 		return mirror{}, "whose origin no pin in Package.resolved names"
 	}
 	out, _, err = g("rev-list", "-n", "1", "--reflog", "--not", "--all")
@@ -425,11 +430,11 @@ func tagRefs(g gitFunc) (map[string]string, error) {
 	return tags, nil
 }
 
-// pinned reports whether url names the same package as a pin's location,
-// as samePackageLocation decides.
-func pinned(url string, pins map[string]pin) bool {
+// pinned reports whether a clone's origin matches any pin, with a folder
+// check for .git aliases.
+func pinned(url, folder string, pins map[string]pin) bool {
 	for _, p := range pins {
-		if samePackageLocation(url, p.location) {
+		if samePackageLocation(url, p.location, folder) {
 			return true
 		}
 	}
@@ -497,29 +502,129 @@ func sameLocation(url, location string) bool {
 	return strings.TrimSuffix(url, "/") == strings.TrimSuffix(location, "/")
 }
 
-// samePackageLocation reports whether a SwiftPM bare clone's origin URL
-// is a pin's location in Package.resolved.
-// It follows the rules of sameLocation, except that two remote URLs
-// must be equal after one trailing slash and then one trailing .git
-// are removed from each.
-// SwiftPM removes a .git suffix from a URL's last path component
-// when it computes the package identity and the name and hash
-// of the folder in repositories, so it reuses one bare clone
-// for a URL with the suffix and the same URL without it.
-// Git makes no such rule, so submodules use sameLocation.
-// A local path keeps its suffix, because dep and dep.git
-// are different directories.
-func samePackageLocation(url, location string) bool {
-	if isRemoteURL(url) && isRemoteURL(location) {
-		return trimPackageURL(url) == trimPackageURL(location)
+// samePackageLocation applies sameLocation to a SwiftPM bare clone's origin
+// and a pin's location. It also accepts a single lowercase .git suffix on
+// a nonempty repository name in an ASCII remote URL or scp-style address.
+// The name that remains must have no .git suffix in any case. The addresses
+// must otherwise match, including any port, query, and fragment, with one
+// optional trailing slash on each path. File:// URLs and local paths keep their
+// suffixes. An alias must have the same SwiftPM canonical URL and the clone
+// must be in the folder SwiftPM computes from the pin.
+func samePackageLocation(origin, location, folder string) bool {
+	if sameLocation(origin, location) {
+		return true
 	}
-	return sameLocation(url, location)
+	shorter, originTail := splitPackageURL(origin)
+	longer, pinTail := splitPackageURL(location)
+	if originTail != pinTail {
+		return false
+	}
+	if len(shorter) > len(longer) {
+		shorter, longer = longer, shorter
+	}
+	if longer != shorter+".git" || !isPackageRepositoryURL(shorter) {
+		return false
+	}
+	// SwiftPM normalizes literal Unicode before hashing. Use ASCII spellings
+	// (including percent-encoded UTF-8), whose normalization is unambiguous.
+	if strings.IndexFunc(origin, unsupportedPackageURLChar) >= 0 ||
+		strings.IndexFunc(location, unsupportedPackageURLChar) >= 0 {
+		return false
+	}
+	canonical := canonicalPackageURL(location)
+	if canonicalPackageURL(origin) != canonical {
+		return false
+	}
+	// RepositorySpecifier.basename takes the last slash-delimited component
+	// of the entire location, including any query or fragment.
+	name := strings.TrimSuffix(path.Base(location), ".git")
+	hash := sha256.Sum256([]byte(canonical))
+	return folder == fmt.Sprintf("%s-%x", name, hash[:4])
 }
 
-// trimPackageURL removes one trailing slash and then one trailing .git
-// from a remote URL.
-func trimPackageURL(url string) string {
-	return strings.TrimSuffix(strings.TrimSuffix(url, "/"), ".git")
+// splitPackageURL keeps the query and fragment intact for the comparison.
+func splitPackageURL(s string) (base, tail string) {
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s, tail = s[:i], s[i:]
+	}
+	return strings.TrimSuffix(s, "/"), tail
+}
+
+// isPackageRepositoryURL checks that the shorter spelling still ends in a
+// repository name, with no .git suffix in any case.
+func isPackageRepositoryURL(s string) bool {
+	var repoPath string
+	if scheme := schemeURL.FindString(s); scheme != "" {
+		host, rest, _ := strings.Cut(s[len(scheme):], "/")
+		if host == "" || strings.EqualFold(scheme, "file://") {
+			return false
+		}
+		repoPath = rest
+	} else if isRemoteURL(s) {
+		i := strings.IndexByte(s, ':')
+		if bracket := strings.IndexByte(s, '['); bracket >= 0 && bracket < i {
+			end := strings.Index(s[bracket:], "]:")
+			if end < 0 {
+				return false
+			}
+			i = bracket + end + 1
+		}
+		repoPath = s[i+1:]
+	}
+	name := repoPath[strings.LastIndexByte(repoPath, '/')+1:]
+	name = unescapePackageComponent(name)
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/") &&
+		!strings.HasSuffix(strings.ToLower(name), ".git")
+}
+
+func unsupportedPackageURLChar(r rune) bool { return r <= ' ' || r >= 0x7f || r == '\\' }
+
+// canonicalPackageURL returns the input to RepositoryManager's SHA-256 hash
+// for an ASCII remote address. Its transformations follow CanonicalPackageURL
+// in SwiftPM's PackageIdentity.swift, in the same order.
+func canonicalPackageURL(s string) string {
+	s = strings.ToLower(s)
+	prefix := schemeURL.FindString(s)
+	s = s[len(prefix):]
+	detectedScheme := strings.TrimSuffix(prefix, "://")
+	scheme := detectedScheme
+	if at, slash := strings.IndexByte(s, '@'), strings.IndexByte(s, '/'); at >= 0 && at < slash {
+		user, _, _ := strings.Cut(s[:at], ":")
+		s = strings.Replace(s[at+1:], "/~/", "/~"+user+"/", 1)
+		if user == "git" && scheme == "" {
+			scheme = "ssh"
+		}
+	}
+	// SwiftPM removes from the first colon through the last digit when
+	// both are before the first slash.
+	if colon, slash := strings.IndexByte(s, ':'), strings.IndexByte(s, '/'); colon >= 0 && colon < slash {
+		if digit := strings.LastIndexAny(s, "0123456789"); digit > colon && digit < slash {
+			s = s[:colon] + s[digit+1:]
+		}
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
+	}
+	if detectedScheme == "" || detectedScheme == "ssh" {
+		if colon, slash := strings.IndexByte(s, ':'), strings.IndexByte(s, '/'); colon >= 0 && (slash < 0 || colon < slash) {
+			s = s[:colon] + "/" + s[colon+1:]
+		}
+	}
+	components := strings.FieldsFunc(s, func(r rune) bool { return r == '/' })
+	for i := range components {
+		components[i] = unescapePackageComponent(components[i])
+	}
+	if last := len(components) - 1; last >= 0 {
+		components[last] = strings.TrimSuffix(components[last], ".git")
+	}
+	return strings.Join(components, "/") + "_" + scheme
+}
+
+func unescapePackageComponent(s string) string {
+	if decoded, err := url.PathUnescape(s); err == nil && utf8.ValidString(decoded) {
+		return decoded
+	}
+	return s
 }
 
 // checkCheckout returns why the checkout at dir has work that
